@@ -1,7 +1,7 @@
 # IBL Python Libraries
-[![Coverage badge](https://img.shields.io/endpoint.svg?url=https%3A%2F%2Fibllib.hooks.internationalbrainlab.org%2Fcoverage%2Fibllib%2Fmaster)](https://ibllib.hooks.internationalbrainlab.org/coverage/master)
-[![Tests status badge](https://img.shields.io/endpoint.svg?url=https%3A%2F%2Fibllib.hooks.internationalbrainlab.org%2Ftests%2Fibllib%2Fmaster)](https://ibllib.hooks.internationalbrainlab.org/logs/records/master)
-[![Tests status badge](https://img.shields.io/endpoint?label=develop&url=https%3A%2F%2Fibllib.hooks.internationalbrainlab.org%2Ftests%2Fibllib%2Fdevelop)](https://ibllib.hooks.internationalbrainlab.org/logs/records/develop)
+[![Coverage Status](https://coveralls.io/repos/github/int-brain-lab/ibllib/badge.svg?branch=master)](https://coveralls.io/github/int-brain-lab/ibllib?branch=master)
+[![Unit Tests](https://github.com/int-brain-lab/ibllib/actions/workflows/unit-tests.yml/badge.svg?branch=master)](https://github.com/int-brain-lab/ibllib/actions/workflows/unit-tests.yml)
+[![Integration Tests](https://github.com/int-brain-lab/ibllib/actions/workflows/integration-tests.yml/badge.svg)](https://github.com/int-brain-lab/ibllib/actions/workflows/integration-tests.yml)
 
 ## Description
 Library used to implement the International Brain Laboratory data pipeline. Currently in active development.
