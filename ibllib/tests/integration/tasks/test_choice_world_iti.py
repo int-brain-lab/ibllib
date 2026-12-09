@@ -77,7 +77,7 @@ class TestHabituationTrialsBpod(ITITemplate):
             'stimOffTrigger_times',
             'stimOff_times',
         ]
-        times = np.c_[trials['intervals'][:, 0], *(trials[k] for k in events), trials['intervals'][:, 1]][1:, :]
+        times = np.c_[(trials['intervals'][:, 0], *(trials[k] for k in events), trials['intervals'][:, 1])][1:, :]
         self.assertTrue(np.all(np.diff(times, axis=1) >= 0))
         np.testing.assert_array_equal(trials['intervals'][:, 0], trials['stimOnTrigger_times'])
         np.testing.assert_array_equal(trials['stimOff_times'], trials['itiIn_times'])
