@@ -1,6 +1,7 @@
 """Tests for ephys FPGA sync and FPGA wheel extraction."""
 
 import unittest
+from unittest import mock
 import tempfile
 from pathlib import Path
 import pickle
@@ -955,6 +956,171 @@ class TestFpgaTrials(unittest.TestCase):
         self.assertFalse(extractor._is_trials_object_attribute('foo_bar', variable_length_vars='foo_bar'))
         extractor.save_names = extractor.save_names[:-1] + ('_ibl_foo.bar_times.csv',)
         self.assertFalse(extractor._is_trials_object_attribute('foo_bar'))
+
+
+class TestFpgaTrialsHabituation(unittest.TestCase):
+    """Test FpgaTrialsHabituation class."""
+
+    def test_ambiguous_ttl_versions(self):
+        """Test that extraction raises for versions with two 1 s Bpod TTLs per trial."""
+        extractor = ephys_fpga.FpgaTrialsHabituation('subject/2020-01-01/001')
+        sync, chmap = {'times': np.array([]), 'polarities': np.array([]), 'channels': np.array([])}, {'bpod': 0}
+        for ver in ('8.9.0', '8.10.2', '8.12.5'):
+            extractor.settings = {'IBLRIG_VERSION': ver}
+            with self.subTest(version=ver), self.assertRaises(NotImplementedError):
+                extractor._extract(sync=sync, chmap=chmap)
+        # Other versions should proceed to extraction
+        for ver in ('8.8.2', '8.12.6', '', None, 'foo'):
+            extractor.settings = {'IBLRIG_VERSION': ver}
+            with self.subTest(version=ver), mock.patch.object(ephys_fpga.FpgaTrials, '_extract') as super_extract:
+                extractor._extract(sync=sync, chmap=chmap)
+                super_extract.assert_called_once()
+
+
+class TestGetProtocolPeriod(unittest.TestCase):
+    """Test for ephys_fpga.get_protocol_period function."""
+
+    def setUp(self):
+        from iblutil.spacer import Spacer
+        from ibllib.io.session_params import write_params
+
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.session_path = Path(tmp.name, 'subject', '2020-01-01', '001')
+        self.session_path.mkdir(parents=True)
+        tasks = [{f'task{i}ChoiceWorld': {'collection': f'raw_task_data_{i:02}'}} for i in range(2)]
+        write_params(self.session_path, {'version': '1.0.0', 'tasks': tasks})
+        # Two protocols, each starting with a spacer followed by some trial TTLs
+        self.spacer = Spacer()
+        self.spacer_starts = (10.0, 100.0)
+        up = np.concatenate([np.r_[t + self.spacer.times, t + 10 + np.arange(20)] for t in self.spacer_starts])
+        times = np.c_[up, up + self.spacer.tup].flatten()
+        self.bpod = {'times': times, 'polarities': np.tile([1, -1], up.size)}
+
+    def test_get_protocol_period(self):
+        spacer_length = len(self.spacer.generate_template(fs=1000)) / 1000
+        start, end = ephys_fpga.get_protocol_period(self.session_path, 0, self.bpod)
+        np.testing.assert_allclose([self.spacer_starts[0], self.spacer_starts[1]], [start, end], atol=1e-2)
+        start, end = ephys_fpga.get_protocol_period(self.session_path, 1, self.bpod, include_spacer=False)
+        np.testing.assert_allclose(self.spacer_starts[1] + spacer_length, start, atol=1e-2)
+        self.assertIsNone(end)
+
+    def test_missing_spacer(self):
+        """Test that too few detected spacers raises an AssertionError, e.g. when not recorded."""
+        # Remove the second spacer
+        keep = (self.bpod['times'] < self.spacer_starts[1]) | (self.bpod['times'] > self.spacer_starts[1] + 5)
+        bpod = {k: v[keep] for k, v in self.bpod.items()}
+        with self.assertRaises(AssertionError):
+            ephys_fpga.get_protocol_period(self.session_path, 1, bpod)
+        # Protocol 0 should also fail as the spacers can't be unambiguously assigned to protocols
+        with self.assertRaises(AssertionError):
+            ephys_fpga.get_protocol_period(self.session_path, 0, bpod)
+
+    def test_passive_without_spacer(self):
+        """Test passive protocols run with iblrig v8.1 - v8.18, which did not send spacers."""
+        from unittest import mock
+        from ibllib.io.session_params import read_params, write_params
+
+        description = read_params(self.session_path)
+        description['tasks'].insert(1, {'_iblrig_tasks_passiveChoiceWorld': {'collection': 'raw_task_data_01'}})
+        description['tasks'][2] = {'task1ChoiceWorld': {'collection': 'raw_task_data_02'}}
+        write_params(self.session_path, description)
+        settings = {'IBLRIG_VERSION': '8.15.5'}
+        with mock.patch('ibllib.io.extractors.ephys_fpga.raw.load_settings', return_value=settings):
+            # The two choice world spacers should be assigned to protocols 0 and 2
+            with self.assertLogs(ephys_fpga._logger, 'WARNING'):
+                start, end = ephys_fpga.get_protocol_period(self.session_path, 2, self.bpod)
+            np.testing.assert_allclose(self.spacer_starts[1], start, atol=1e-2)
+            self.assertIsNone(end)
+            # The passive protocol period can't be determined from the spacers
+            self.assertRaises(AssertionError, ephys_fpga.get_protocol_period, self.session_path, 1, self.bpod)
+            # From iblrig v8.19.0 passive protocols send spacers, so we expect 3 spacers
+            settings['IBLRIG_VERSION'] = '8.19.0'
+            self.assertRaises(AssertionError, ephys_fpga.get_protocol_period, self.session_path, 0, self.bpod)
+
+    def test_stored_protocol_period(self):
+        """Test that a protocol period stored in the experiment description is used."""
+        from types import SimpleNamespace
+        from ibllib.pipes.behavior_tasks import ChoiceWorldTrialsNidq
+
+        # Simulate a trials task where the period was determined without spacers
+        task = SimpleNamespace(
+            session_path=self.session_path, protocol_number=1, extractor=SimpleNamespace(protocol_period=(np.float64(95.5), None))
+        )
+        description_file = ChoiceWorldTrialsNidq._store_protocol_period(task)
+        self.assertEqual(self.session_path / '_ibl_experiment.description.yaml', description_file)
+        # The stored period should be used regardless of the spacers
+        self.assertEqual((95.5, None), ephys_fpga.get_protocol_period(self.session_path, 1, {'times': [], 'polarities': []}))
+        start, _ = ephys_fpga.get_protocol_period(self.session_path, 0, self.bpod)
+        np.testing.assert_allclose(self.spacer_starts[0], start, atol=1e-2)
+        # Nothing stored if the period was determined from spacers
+        task.extractor.protocol_period = None
+        self.assertIsNone(ChoiceWorldTrialsNidq._store_protocol_period(task))
+
+
+class TestProtocolPeriodValidation(unittest.TestCase):
+    """Tests for FpgaTrials._get_protocol_period and FpgaTrials._validate_protocol_period methods."""
+
+    def setUp(self):
+        from unittest import mock
+
+        n_trials = 100
+        self.extractor = ephys_fpga.FpgaTrials('subject/2020-01-01/001', bpod_trials={'intervals': np.zeros((n_trials, 2))})
+        # One protocol between 100 and 200 s (one trial per second) and an aborted run at 50 s
+        trial_end = np.r_[50.5, 51.5, np.arange(100, 200) + 0.5]
+        intervals = {'trial_start': np.full((0, 2), np.nan), 'trial_end': np.c_[trial_end, trial_end + 1e-3]}
+        patch = mock.patch.object(self.extractor, 'get_bpod_event_times', return_value=(None, intervals))
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def test_validate_protocol_period(self):
+        validate = self.extractor._validate_protocol_period
+        self.assertTrue(validate(None, None, 99, 201))
+        self.assertTrue(validate(None, None, None, None))  # 2 extra TTLs is acceptable
+        with self.assertLogs(ephys_fpga._logger, 'WARNING'):
+            self.assertTrue(validate(None, None, 120, 201))  # 80 TTLs: moderate mismatch, warning only
+        with self.assertLogs(ephys_fpga._logger, 'ERROR'):
+            self.assertFalse(validate(None, None, 50, 99))  # period of aborted run
+        # Extra TTLs are treated more strictly than missing ones
+        self.extractor.bpod_trials['intervals'] = np.zeros((90, 2))
+        with self.assertLogs(ephys_fpga._logger, 'WARNING'):
+            self.assertTrue(validate(None, None, 99, 201))  # 10 extra TTLs (11%): warning only
+        self.extractor.bpod_trials['intervals'] = np.zeros((85, 2))
+        with self.assertLogs(ephys_fpga._logger, 'ERROR'):
+            self.assertFalse(validate(None, None, 99, 201))  # 15 extra TTLs
+        self.extractor.bpod_trials['intervals'] = np.zeros((150, 2))
+        with self.assertLogs(ephys_fpga._logger, 'WARNING'):
+            self.assertTrue(validate(None, None, 99, 201))  # 50 missed TTLs (33%)
+        with self.assertLogs(ephys_fpga._logger, 'WARNING'):  # no trial TTLs detected
+            self.extractor.get_bpod_event_times.return_value = (None, {'trial_end': np.full((0, 2), np.nan)})
+            self.assertTrue(validate(None, None, 50, 99))
+
+    def test_get_protocol_period(self):
+        from unittest import mock
+
+        get_period = self.extractor._get_protocol_period
+        with mock.patch('ibllib.io.extractors.ephys_fpga.get_protocol_period', return_value=(99, 201)) as m:
+            self.assertEqual((99, 201), get_period(None, None, None, 0))
+            m.assert_called_once()
+        self.assertIsNone(self.extractor.protocol_period)
+        # Strict spacer check fails, unchecked spacers give the aborted run's period, trial starts are valid
+        side_effect = (AssertionError('expected 1 spacers, found 2'), (50, 99))
+        with (
+            mock.patch('ibllib.io.extractors.ephys_fpga.get_protocol_period', side_effect=side_effect),
+            mock.patch.object(self.extractor, '_protocol_period_from_trial_starts', return_value=(97.5, 202.5)),
+            self.assertLogs(ephys_fpga._logger, 'WARNING'),
+        ):
+            self.assertEqual((97.5, 202.5), get_period(None, None, None, 0))
+        self.assertEqual((97.5, 202.5), self.extractor.protocol_period)
+        # No valid period
+        side_effect = (AssertionError('expected 1 spacers, found 2'), (50, 99))
+        with (
+            mock.patch('ibllib.io.extractors.ephys_fpga.get_protocol_period', side_effect=side_effect),
+            mock.patch.object(self.extractor, '_protocol_period_from_trial_starts', return_value=(None, None)),
+            mock.patch.object(self.extractor, 'bpod_trials', {'intervals': np.zeros((30, 2))}),
+            self.assertLogs(ephys_fpga._logger, 'WARNING'),
+        ):
+            self.assertRaises(ValueError, get_period, None, None, None, 0)
 
 
 if __name__ == '__main__':

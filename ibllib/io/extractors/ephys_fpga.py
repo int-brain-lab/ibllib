@@ -517,12 +517,75 @@ def get_main_probe_sync(session_path, bin_exists=False):
     return sync, sync_chmap
 
 
-def get_protocol_period(session_path, protocol_number, bpod_sync, exclude_empty_periods=True, include_spacer=True):
+def get_protocol_entry(acquisition_description, protocol_number):
+    """
+    Return the experiment description task entry of a given protocol number.
+
+    The protocol number is the task's position in the 'tasks' list, unless overridden by the
+    entry's 'protocol_number' key.
+
+    Parameters
+    ----------
+    acquisition_description : dict
+        The experiment description data.
+    protocol_number : int
+        The order that the protocol was run in, counted from 0.
+
+    Returns
+    -------
+    str, None
+        The task protocol name, or None if not found.
+    dict, None
+        The task entry (a reference, i.e. not a copy), or None if not found.
+    """
+    for i, task in enumerate(acquisition_description.get('tasks', [])):
+        ((protocol, info),) = task.items()
+        if (info or {}).get('protocol_number', i) == protocol_number:
+            return protocol, info
+    return None, None
+
+
+def sends_protocol_spacer(session_path, protocol, collection):
+    """
+    Whether a task protocol is expected to have sent a spacer at the start.
+
+    Spacers are sent by Bpod at the start of each protocol from iblrig v8. Between iblrig v8.1.0
+    and v8.19.0 the spacers were sent in `ChoiceWorldSession._run`, which the passiveChoiceWorld
+    task overrides, therefore these passive protocols do not have a spacer.
+
+    Parameters
+    ----------
+    session_path : str, pathlib.Path
+        The absolute session path, i.e. '/path/to/subject/yyyy-mm-dd/nnn'.
+    protocol : str
+        The task protocol name, e.g. '_iblrig_tasks_passiveChoiceWorld'.
+    collection : str
+        The raw task data collection, e.g. 'raw_task_data_01'.
+
+    Returns
+    -------
+    bool
+        False if the protocol is not expected to have sent a spacer.
+    """
+    if 'passive' not in protocol.lower():
+        return True
+    settings = raw.load_settings(session_path, task_collection=collection) or {}
+    try:
+        rig_version = version.parse(settings.get('IBLRIG_VERSION') or '')
+    except version.InvalidVersion:
+        return True
+    return not (version.parse('8.1.0') <= rig_version < version.parse('8.19.0'))
+
+
+def get_protocol_period(session_path, protocol_number, bpod_sync, exclude_empty_periods=True, include_spacer=True, strict=True):
     """
     Return the start and end time of the protocol number.
 
     Note that the start time is the start of the spacer pulses and the end time is either None
     if the protocol is the final one, or the start of the next spacer.
+
+    If the protocol's experiment description entry contains a 'protocol_period' key (e.g. because
+    it was determined without the spacers on a previous extraction), this is returned instead.
 
     Parameters
     ----------
@@ -533,40 +596,80 @@ def get_protocol_period(session_path, protocol_number, bpod_sync, exclude_empty_
     bpod_sync : dict
         The sync times and polarities for Bpod BNC1.
     exclude_empty_periods : bool
-        When true, spacers are ignored if no bpod pulses are detected between periods.
+        When true, spacers are ignored if no bpod pulses are detected between periods. If the
+        experiment description is present, these are only ignored if more spacers than expected
+        are detected.
     include_spacer : bool
         When true, the start time returned is the start of the spacer pulse.
         If false, the start time is the end of the spacer pulse and the end time is the start
         of the next spacer pulse.
+    strict : bool
+        If true, the number of detected spacers must match the number expected from the
+        experiment description. If false, the spacers (excluding empty periods) are simply
+        assigned to the protocols in order, which may return the wrong period if a spacer is
+        missing or a protocol was aborted. The period should therefore be validated.
 
     Returns
     -------
-    float
+    float, None
         The time of the detected spacer for the protocol number.
     float, None
         The time of the next detected spacer or None if this is the last protocol run.
+
+    Raises
+    ------
+    AssertionError
+        The number of detected spacers does not match the number expected from the experiment
+        description, or the protocol is not expected to have a spacer.
     """
+    acquisition_description = session_params.read_params(session_path)
+    if acquisition_description:
+        protocol, entry = get_protocol_entry(acquisition_description, protocol_number)
+        if (period := (entry or {}).get('protocol_period')) is not None:
+            _logger.info('Using protocol %i period from experiment description: %s', protocol_number, period)
+            return tuple(period)
+
     # The spacers are TTLs generated by Bpod at the start of each protocol
     sp = Spacer()
     all_spacer_times = sp.find_spacers_from_fronts(bpod_sync)
     spacer_length = len(sp.generate_template(fs=1000)) / 1000
-    periods = np.c_[all_spacer_times + spacer_length, np.r_[all_spacer_times[1:], np.inf]]
-    if exclude_empty_periods:
+    if exclude_empty_periods and all_spacer_times.size:
         # Drop dud protocol spacers (those without any bpod pulses after the spacer)
+        periods = np.c_[all_spacer_times + spacer_length, np.r_[all_spacer_times[1:], np.inf]]
         valid = [np.any((bpod_sync['times'] > pp[0]) & (bpod_sync['times'] < pp[1])) for pp in periods]
     else:
         valid = np.ones(len(all_spacer_times), dtype=bool)
     spacer_times = all_spacer_times[valid]
-    # Ensure that the number of detected spacers matched the number of expected tasks
-    if acquisition_description := session_params.read_params(session_path):
-        n_tasks = len(acquisition_description.get('tasks', []))
-        assert len(spacer_times) >= protocol_number, (
-            f'expected {n_tasks} spacers, found only {len(spacer_times)} - can not return protocol number {protocol_number}.'
-        )
+    # Ensure that the number of detected spacers matches the number of expected spacers
+    if acquisition_description and strict:
+        tasks = [next(iter(t.items())) for t in acquisition_description.get('tasks', [])]
+        n_tasks = len(tasks)
         assert n_tasks > protocol_number >= 0, f'protocol number must be between 0 and {n_tasks}'
+        # Whether each protocol, in the order they were run, is expected to have sent a spacer
+        sends = []
+        for n in range(n_tasks):
+            name, info = get_protocol_entry(acquisition_description, n)
+            assert name is not None, f'protocol number {n} not found in experiment description'
+            sends.append(sends_protocol_spacer(session_path, name, (info or {}).get('collection', f'raw_task_data_{n:02}')))
+        assert sends[protocol_number], f'protocol {protocol_number} ({protocol}) is not expected to have a spacer'
+        # Only drop empty periods if there are more spacers than expected: passive protocols may
+        # send a spacer without any further Bpod pulses
+        if len(all_spacer_times) <= sum(sends):
+            spacer_times = all_spacer_times
+        assert len(spacer_times) == sum(sends), (
+            f'expected {sum(sends)} spacers, found {len(spacer_times)} - can not determine protocol {protocol_number} period'
+        )
+        if sum(sends) < n_tasks:
+            _logger.warning(
+                'Protocol(s) %s not expected to have spacers (passive protocol with iblrig < 8.19.0)',
+                [n for n, x in enumerate(sends) if not x],
+            )
+        start = spacer_times[sum(sends[:protocol_number])]
     else:
-        assert protocol_number < len(spacer_times)
-    start = spacer_times[int(protocol_number)]
+        assert protocol_number < len(spacer_times), f'found only {len(spacer_times)} spacers'
+        start = spacer_times[int(protocol_number)]
+        if acquisition_description:
+            _logger.warning('Protocol %i period assigned without checking the number of spacers', protocol_number)
     i = np.where(all_spacer_times == start)[0][0]
     if not include_spacer:
         start += spacer_length
@@ -658,6 +761,7 @@ class FpgaTrials(extractors_base.BaseExtractor):
         self.bpod2fpga = None
         self.bpod_trials = bpod_trials
         self.frame2ttl = self.audio = self.bpod = self.settings = None
+        self.protocol_period = None  # (tmin, tmax) if the protocol period was determined without spacers
         if bpod_extractor:
             self.bpod_extractor = bpod_extractor
             self._update_var_names()
@@ -750,6 +854,154 @@ class FpgaTrials(extractors_base.BaseExtractor):
         """
         return get_sync_and_chn_map(self.session_path, sync_collection)
 
+    def _get_protocol_period(self, sync, chmap, bpod, protocol_number, **kwargs):
+        """
+        Determine and validate the protocol period.
+
+        The protocol spacers (see `get_protocol_period`) are used if their number matches the
+        experiment description. Otherwise the spacers are assigned to the protocols in order,
+        and finally the trial start TTLs are used (see `_protocol_period_from_trial_starts`).
+        Each period is validated by the number of Bpod trial TTLs it contains. If the period was
+        not determined from the spacers, it is recorded in the `protocol_period` attribute so that
+        it may be stored in the experiment description.
+
+        Parameters
+        ----------
+        sync : dict
+            The DAQ sync times, polarities and channels.
+        chmap : dict
+            The DAQ channel map.
+        bpod : dict
+            The Bpod channel sync times and polarities.
+        protocol_number : int
+            The order that the protocol was run in, counted from 0.
+
+        Returns
+        -------
+        float, None
+            The protocol start time.
+        float, None
+            The protocol end time.
+
+        Raises
+        ------
+        ValueError
+            No valid protocol period was found.
+        """
+
+        def from_spacers(strict):
+            return get_protocol_period(self.session_path, protocol_number, bpod, include_spacer=False, strict=strict)
+
+        methods = (
+            ('spacers', lambda: from_spacers(True)),
+            ('spacers (unchecked)', lambda: from_spacers(False)),
+            ('trial start TTLs', lambda: self._protocol_period_from_trial_starts(sync, chmap, **kwargs)),
+        )
+        for i, (name, method) in enumerate(methods):
+            try:
+                tmin, tmax = method()
+            except (AssertionError, IndexError, ValueError) as ex:
+                # e.g. the spacer was sent before the DAQ recording started, or not sent at all
+                _logger.warning('Failed to find protocol %i period from %s: %s', protocol_number, name, ex)
+                continue
+            if self._validate_protocol_period(sync, chmap, tmin, tmax, **kwargs):
+                if i > 0:
+                    _logger.warning('Protocol %i period determined from %s', protocol_number, name)
+                    # Record the period so that it may be stored in the experiment description
+                    self.protocol_period = (tmin, tmax)
+                return tmin, tmax
+        raise ValueError(f'Failed to find a valid period for protocol {protocol_number}')
+
+    def _validate_protocol_period(self, sync, chmap, tmin, tmax, **kwargs):
+        """
+        Check that the number of Bpod trial TTLs within the protocol period matches the Bpod data.
+
+        Either the trial start or trial end TTLs are used, whichever count is closest to the number
+        of Bpod trials, as the short trial start TTLs are often missed at low sampling rates. TTLs
+        are frequently missed but rarely spurious, therefore the period is rejected if it contains
+        more than a few extra TTLs (e.g. when it includes another protocol), or less than half the
+        expected number (e.g. when it is that of an aborted run of the same protocol).
+
+        Parameters
+        ----------
+        sync : dict
+            The DAQ sync times, polarities and channels.
+        chmap : dict
+            The DAQ channel map.
+        tmin, tmax : float, None
+            The protocol period. None means unbounded.
+
+        Returns
+        -------
+        bool
+            False if the period contains more than max(10, 10%) extra trial TTLs, or fewer than
+            max(10, 50%) of the expected number. True if the counts are similar, or if the trial
+            TTLs can't be detected.
+        """
+        n_trials = len(self.bpod_trials['intervals'])
+        try:
+            _, intervals = self.get_bpod_event_times(sync, chmap, **kwargs)
+        except Exception as ex:
+            _logger.warning('Failed to validate protocol period: %s', ex)
+            return True
+        tmin = -np.inf if tmin is None else tmin
+        tmax = np.inf if tmax is None else tmax
+        counts = [
+            np.sum((v[:, 0] >= tmin) & (v[:, 0] <= tmax))
+            for k, v in intervals.items()
+            if k in ('trial_start', 'trial_end') and v.size and np.any(np.isfinite(v[:, 0]))
+        ]
+        if not counts:
+            _logger.warning('No Bpod trial TTLs detected; protocol period not validated')
+            return True
+        n_ttl = min(counts, key=lambda x: abs(x - n_trials))
+        # Missed TTLs are common whereas spurious ones are rare, so we are stricter on extra TTLs
+        if (n_ttl - n_trials) > max(10, n_trials / 10) or (n_trials - n_ttl) > max(10, n_trials / 2):
+            _logger.error('Protocol period (%s, %s) contains %i trial TTLs; expected %i', tmin, tmax, n_ttl, n_trials)
+            return False
+        if abs(n_ttl - n_trials) > n_trials / 10:
+            _logger.warning('Protocol period (%s, %s) contains %i trial TTLs; expected %i', tmin, tmax, n_ttl, n_trials)
+        return True
+
+    def _protocol_period_from_trial_starts(self, sync, chmap, **kwargs):
+        """
+        Estimate the protocol period by aligning the Bpod trial start times to the trial start TTLs.
+
+        Used for sessions without protocol spacers (or where they were not recorded). This will
+        exclude any passive signals at the end of the session (e.g. in ephysChoiceWorld) that tend
+        to ruin the final trial extraction.
+
+        Parameters
+        ----------
+        sync : dict
+            The DAQ sync times, polarities and channels.
+        chmap : dict
+            The DAQ channel map.
+
+        Returns
+        -------
+        float, None
+            The protocol start time, or None if the alignment failed.
+        float, None
+            The protocol end time, or None if the alignment failed.
+        """
+        _, trial_ints = self.get_bpod_event_times(sync, chmap, **kwargs)
+        t_trial_start = trial_ints.get('trial_start', np.array([[np.nan, np.nan]]))[:, 0]
+        bpod_start = self.bpod_trials['intervals'][:, 0]
+        if len(t_trial_start) > len(bpod_start) / 2:  # if least half the trial start TTLs detected
+            _logger.warning('Attempting to get protocol period from aligning trial start TTLs')
+            fcn, *_ = sync_timestamps(bpod_start, t_trial_start)
+            buffer = 2.5  # the number of seconds to include before/after task
+            start, end = fcn(self.bpod_trials['intervals'].flat[[0, -1]])
+            # NB: The following was added by k1o0 in commit b31d14e5113180b50621c985b2f230ba84da1dd3
+            # however it is not clear why this was necessary and it appears to defeat the purpose of
+            # removing the passive protocol part from the final trial extraction in ephysChoiceWorld.
+            #   tmin = min(sync['times'][0], start - buffer)
+            #   tmax = max(sync['times'][-1], end + buffer)
+            return start - buffer, end + buffer
+        # This type of alignment fails for some sessions, e.g. mesoscope
+        return None, None
+
     def _extract(
         self, sync=None, chmap=None, sync_collection='raw_ephys_data', task_collection='raw_behavior_data', **kwargs
     ) -> dict:
@@ -820,30 +1072,11 @@ class FpgaTrials(extractors_base.BaseExtractor):
         # Get the spacer times for this protocol
         if any(arg in kwargs for arg in ('tmin', 'tmax')):
             tmin, tmax = kwargs.get('tmin'), kwargs.get('tmax')
-        elif (protocol_number := kwargs.get('protocol_number')) is not None:  # look for spacer
-            # The spacers are TTLs generated by Bpod at the start of each protocol
-            tmin, tmax = get_protocol_period(self.session_path, protocol_number, bpod, include_spacer=False)
+        elif kwargs.get('protocol_number') is not None:  # look for spacer
+            tmin, tmax = self._get_protocol_period(sync, chmap, bpod, **kwargs)
         else:
-            # Older sessions don't have protocol spacers so we sync the Bpod intervals here to
-            # find the approximate end time of the protocol (this will exclude the passive signals
-            # in ephysChoiceWorld that tend to ruin the final trial extraction).
-            _, trial_ints = self.get_bpod_event_times(sync, chmap, **kwargs)
-            t_trial_start = trial_ints.get('trial_start', np.array([[np.nan, np.nan]]))[:, 0]
-            bpod_start = self.bpod_trials['intervals'][:, 0]
-            if len(t_trial_start) > len(bpod_start) / 2:  # if least half the trial start TTLs detected
-                _logger.warning('Attempting to get protocol period from aligning trial start TTLs')
-                fcn, *_ = sync_timestamps(bpod_start, t_trial_start)
-                buffer = 2.5  # the number of seconds to include before/after task
-                start, end = fcn(self.bpod_trials['intervals'].flat[[0, -1]])
-                # NB: The following was added by k1o0 in commit b31d14e5113180b50621c985b2f230ba84da1dd3
-                # however it is not clear why this was necessary and it appears to defeat the purpose of
-                # removing the passive protocol part from the final trial extraction in ephysChoiceWorld.
-                #   tmin = min(sync['times'][0], start - buffer)
-                #   tmax = max(sync['times'][-1], end + buffer)
-                tmin = start - buffer
-                tmax = end + buffer
-            else:  # This type of alignment fails for some sessions, e.g. mesoscope
-                tmin = tmax = None
+            tmin, tmax = self._protocol_period_from_trial_starts(sync, chmap, **kwargs)
+            self._validate_protocol_period(sync, chmap, tmin, tmax, **kwargs)  # log only
 
         # Remove unnecessary data from sync
         selection = np.logical_and(
@@ -1511,11 +1744,18 @@ class FpgaTrialsHabituation(FpgaTrials):
         # Version check: the ITI in TTL was added in a later version
         if not self.settings:
             self.settings = raw.load_settings(session_path=self.session_path, task_collection=task_collection)
-        iblrig_version = version.parse(self.settings.get('IBL_VERSION', '0.0.0'))
-        if version.parse('8.9.3') <= iblrig_version < version.parse('8.12.6'):
+        try:
+            iblrig_version = version.parse(self.settings.get('IBLRIG_VERSION') or '0.0.0')
+        except version.InvalidVersion:
+            iblrig_version = version.Version('0.0.0')
+        if version.parse('8.9.0') <= iblrig_version < version.parse('8.12.6'):
             """A second 1s TTL was added in this version during the 'iti' state, however this is
             unrelated to the trial ITI and is unfortunately the same length as the trial start TTL."""
-            raise NotImplementedError('Ambiguous TTLs in 8.9.3 >= version < 8.12.6')
+            raise NotImplementedError('Ambiguous TTLs in 8.9.0 <= version < 8.12.6')
+
+        if self._has_exit_state():
+            # From iblrig v8.30.0 each trial ends with a 0.5 s TTL, the only TTL of this length
+            self.sync_field = 'itiIn_times'
 
         trials = super()._extract(
             sync=sync, chmap=chmap, sync_collection=sync_collection, task_collection=task_collection, **kwargs
@@ -1523,12 +1763,89 @@ class FpgaTrialsHabituation(FpgaTrials):
 
         return trials
 
+    def _has_exit_state(self) -> bool:
+        """
+        Check whether the habituation trials end with the 'hide_stim' and 'exit_state' states.
+
+        From iblrig v8.30.0 the habituationChoiceWorld state machine follows the same structure as
+        trainingChoiceWorld (see :meth:`HabituationTrials.has_exit_state`). The state names of the
+        raw Bpod data are used if available, otherwise the iblrig version is used.
+
+        Returns
+        -------
+        bool
+            True if the iblrig v8.30.0 habituation state machine was used.
+        """
+        from ibllib.io.extractors.habituation_trials import HabituationTrials
+
+        raw_trials = getattr(getattr(self, 'bpod_extractor', None), 'bpod_trials', None)
+        if raw_trials:
+            return HabituationTrials.has_exit_state(raw_trials)
+        try:
+            iblrig_version = version.parse((self.settings or {}).get('IBLRIG_VERSION') or '0.0.0')
+        except version.InvalidVersion:
+            return False
+        return iblrig_version >= version.parse('8.30.0')
+
+    def _get_bpod_trial_ttls(self, sync, chmap, display=False):
+        """
+        Extract Bpod trial TTLs from sync for the iblrig v8.30.0 habituation state machine.
+
+        Each trial has three Bpod TTLs: one during the 'stim_on' state (lasting until the stimulus
+        is detected by the frame2ttl, up to 100 ms), one during the 'reward' state (lasting the
+        valve open time), and a 0.5 s TTL during the 'exit_state' at the end of the trial. As the
+        first two may be of similar length, they are instead distinguished by their timing: the
+        reward TTL is followed by the 'post_reward' and 'hide_stim' states (~0.6 s) before the
+        'exit_state' TTL, while the trial start TTL precedes the reward by the stimulus delay
+        (~10 s).
+
+        Parameters
+        ----------
+        sync : dict
+            A dictionary with keys ('times', 'polarities', 'channels'), containing the sync pulses
+            and the corresponding channel numbers. Must contain a 'bpod' key.
+        chmap : dict
+            A map of channel names and their corresponding indices.
+        display : bool
+            If true, plots the TTLs with coloured lines delineating the assigned events.
+
+        Returns
+        -------
+        dict
+            A dictionary with keys {'times', 'polarities'} containing Bpod TTL fronts.
+        dict
+            A dictionary of events ('trial_start', 'valve_open', 'trial_end', 'unassigned') and
+            their intervals as an Nx2 array.
+        """
+        max_valve_to_exit = 2.0  # maximum time between valve TTL end and the next exit_state TTL
+        bpod = get_sync_fronts(sync, chmap['bpod'])
+        if bpod.times.size == 0:
+            raise err.SyncBpodFpgaException('No Bpod event found in FPGA. No behaviour extraction. Check channel maps.')
+        ttls = self._assign_events(
+            bpod['times'], bpod['polarities'], {'trial_end': (0.4, np.inf), 'short': (0, 0.4)}, display=display
+        )
+        short, trial_end = ttls['short'], ttls['trial_end']
+        # For each short TTL, the time until the next trial end TTL
+        i_next = np.searchsorted(trial_end[:, 0], short[:, 1])
+        next_end = np.r_[trial_end[:, 0], np.inf][i_next]
+        is_valve = (next_end - short[:, 1]) < max_valve_to_exit
+        bpod_event_intervals = {
+            'trial_start': short[~is_valve, :],
+            'valve_open': short[is_valve, :],
+            'trial_end': trial_end,
+            'unassigned': ttls['unassigned'],
+        }
+        return bpod, bpod_event_intervals
+
     def get_bpod_event_times(self, sync, chmap, bpod_event_ttls=None, display=False, **kwargs):
         """
         Extract Bpod times from sync.
 
         Currently (at least v8.12 and below) there is no trial start or end TTL, only an ITI pulse.
         Also the first trial pulse is incorrectly assigned due to its abnormal length.
+
+        From iblrig v8.30.0 the Bpod TTLs are assigned by `_get_bpod_trial_ttls` unless
+        `bpod_event_ttls` is provided.
 
         Parameters
         ----------
@@ -1547,6 +1864,8 @@ class FpgaTrialsHabituation(FpgaTrials):
         dict
             A dictionary of events (from `bpod_event_ttls`) and their intervals as an Nx2 array.
         """
+        if bpod_event_ttls is None and self._has_exit_state():
+            return self._get_bpod_trial_ttls(sync, chmap, display=display)
         bpod = get_sync_fronts(sync, chmap['bpod'])
         if bpod.times.size == 0:
             raise err.SyncBpodFpgaException('No Bpod event found in FPGA. No behaviour extraction. Check channel maps.')
@@ -1592,6 +1911,8 @@ class FpgaTrialsHabituation(FpgaTrials):
         dict
             A map of trial event timestamps.
         """
+        if self._has_exit_state():
+            return self._build_trials(sync, chmap, display=display, **kwargs)
         # Get the events from the sync.
         # Store the cleaned frame2ttl, audio, and bpod pulses as this will be used for QC
         self.frame2ttl = self.get_stimulus_update_times(sync, chmap, **kwargs)
@@ -1666,6 +1987,85 @@ class FpgaTrialsHabituation(FpgaTrials):
             color_map = TABLEAU_COLORS.keys()
             for (event_name, event_times), c in zip(trials.to_df().items(), cycle(color_map)):
                 plots.vertical_lines(event_times, ymin=0, ymax=ymax, ax=ax, color=c, label=event_name, linewidth=width)
+            ax.legend()
+            ax.set_yticks([0, 1, 2, 3])
+            ax.set_yticklabels(['', 'bpod', 'f2ttl', 'audio'])
+            ax.set_ylim([0, 4])
+
+        return out
+
+    def _build_trials(self, sync, chmap, display=False, **kwargs):
+        """
+        Extract task related event times from the sync for the iblrig v8.30.0 state machine.
+
+        The Bpod clock is synced to the DAQ using the 'exit_state' TTL onsets (itiIn_times). The
+        trial intervals and trigger times are taken from Bpod. Each stimulus, go cue and valve open
+        event is the first DAQ event after its Bpod trigger, and before the next trigger.
+
+        Parameters
+        ----------
+        sync : dict
+            'polarities' of fronts detected on sync trace for all 16 chans and their 'times'
+        chmap : dict
+            Map of channel names and their corresponding index.  Default to constant.
+        display : bool, matplotlib.pyplot.Axes
+            Show the full session sync pulses display.
+
+        Returns
+        -------
+        dict
+            A map of trial event timestamps.
+        """
+        self.frame2ttl = self.get_stimulus_update_times(sync, chmap, **kwargs)
+        self.audio, audio_event_intervals = self.get_audio_event_times(sync, chmap, **kwargs)
+        self.bpod, bpod_event_intervals = self.get_bpod_event_times(sync, chmap, display=display, **kwargs)
+        if not set(bpod_event_intervals.keys()) >= {'trial_start', 'valve_open', 'trial_end'}:
+            raise ValueError(
+                'Expected at least "trial_start", "trial_end", and "valve_open" Bpod events. '
+                '`bpod_event_ttls` kwarg may be incorrect.'
+            )
+
+        fpga_events = alfio.AlfBunch({
+            'intervals_0': bpod_event_intervals['trial_start'][:, 0],
+            'intervals_1': bpod_event_intervals['trial_end'][:, 1],
+            'itiIn_times': bpod_event_intervals['trial_end'][:, 0],
+            'feedback_times': bpod_event_intervals['valve_open'][:, 0],
+            'valveClose_times': bpod_event_intervals['valve_open'][:, 1],
+            'goCue_times': audio_event_intervals['ready_tone'][:, 0],
+        })
+
+        # Sync the Bpod clock to the DAQ.
+        self.bpod2fpga, drift_ppm, ibpod, ifpga = self.sync_bpod_clock(self.bpod_trials, fpga_events, self.sync_field)
+
+        out = alfio.AlfBunch()
+        # Add the Bpod trial events, converting the timestamp fields to FPGA time.
+        out.update({k: self.bpod_trials[k][ibpod] for k in self.bpod_fields})
+        out.update({k: self.bpod2fpga(self.bpod_trials[k][ibpod]) for k in self.bpod_rsync_fields})
+
+        # Assign each DAQ event to the Bpod trial events. These are already in the same order as
+        # the Bpod trials so unlike in the superclass there is no need to index by `ifpga`.
+        def first_after(trigger, events, before):
+            return _assign_events_to_trial(trigger, events, take='first', t_trial_end=before)
+
+        f2ttl_t = self.frame2ttl['times']
+        trials = alfio.AlfBunch({
+            'goCue_times': first_after(out['goCueTrigger_times'], fpga_events['goCue_times'], out['stimCenterTrigger_times']),
+            'feedback_times': first_after(
+                out['stimCenterTrigger_times'], fpga_events['feedback_times'], out['stimOffTrigger_times']
+            ),
+            'stimOn_times': first_after(out['stimOnTrigger_times'], f2ttl_t, out['stimCenterTrigger_times']),
+            'stimCenter_times': first_after(out['stimCenterTrigger_times'], f2ttl_t, out['stimOffTrigger_times']),
+            'stimOff_times': first_after(out['stimOffTrigger_times'], f2ttl_t, out['intervals'][:, 1]),
+        })
+        out.update(trials)
+
+        if display:  # pragma: no cover
+            ax = plt.figure('Bpod FPGA Sync').gca() if isinstance(display, bool) else display
+            plots.squares(self.bpod['times'], self.bpod['polarities'] * 0.4 + 1, ax=ax, color='k')
+            plots.squares(self.frame2ttl['times'], self.frame2ttl['polarities'] * 0.4 + 2, ax=ax, color='k')
+            plots.squares(self.audio['times'], self.audio['polarities'] * 0.4 + 3, ax=ax, color='k')
+            for (event_name, event_times), c in zip(trials.items(), cycle(TABLEAU_COLORS.keys())):
+                plots.vertical_lines(event_times, ymin=0, ymax=5, ax=ax, color=c, label=event_name, linewidth=0.5)
             ax.legend()
             ax.set_yticks([0, 1, 2, 3])
             ax.set_yticklabels(['', 'bpod', 'f2ttl', 'audio'])

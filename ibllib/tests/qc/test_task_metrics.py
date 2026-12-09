@@ -26,6 +26,8 @@ def _create_test_qc_outcomes():
     outcomes['_task_reward_volume_set'] = outcomes['_task_goCue_delays'] = spec.QC.FAIL
     outcomes['_task_errorCue_delays'] = outcomes['_task_stimOff_delays'] = spec.QC.PASS
     outcomes['_task_iti_delays'] = spec.QC.CRITICAL
+    outcomes['_task_wheel_integrity'] = spec.QC.WARNING
+    outcomes['_task_wheel_discontinuities'] = spec.QC.FAIL
     return outcomes
 
 
@@ -86,9 +88,20 @@ class TestAggregateOutcome(unittest.TestCase):
                 'probabilityLeft': spec.QC.NOT_SET,
                 'feedback_times': spec.QC.PASS,
                 'firstMovement_times': spec.QC.NOT_SET,
+                'rewardVolume': spec.QC.FAIL,  # worst of reward_volumes and reward_volume_set
             },
+            # Datasets of checks decorated with ibllib.qc.base.return_qc_datasets
+            '_ibl_wheel.position': {'_task_wheel_discontinuities': spec.QC.FAIL, '_task_wheel_integrity': spec.QC.WARNING},
+            '_ibl_wheel.timestamps': {'_task_wheel_integrity': spec.QC.WARNING},
+            '_ibl_wheelMoves.intervals': {'_task_wheel_discontinuities': spec.QC.FAIL},
+            '_ibl_wheelMoves.peakAmplitude': {'_task_wheel_discontinuities': spec.QC.FAIL},
         }
         self.assertDictEqual(expected, dataset_outcomes)
+        # Checks without outcomes (e.g. habituation QC) should be ignored
+        del outcomes['_task_wheel_integrity']
+        dataset_outcomes = qcmetrics.TaskQC.compute_dataset_qc_status(outcomes)
+        self.assertNotIn('_ibl_wheel.timestamps', dataset_outcomes)
+        self.assertEqual({'_task_wheel_discontinuities'}, dataset_outcomes['_ibl_wheel.position'].keys())
 
 
 class TestDatasetQC(unittest.TestCase):
@@ -98,6 +111,7 @@ class TestDatasetQC(unittest.TestCase):
             {'name': '_ibl_trials.table.pqt', 'qc': 'NOT_SET', 'id': str(uuid4())},
             {'name': '_ibl_other.intervals.npy', 'qc': 'PASS', 'id': str(uuid4())},
             {'name': '_ibl_trials.stimOff_times.npy', 'qc': 'NOT_SET', 'id': str(uuid4())},
+            {'name': '_ibl_wheel.position.npy', 'qc': 'NOT_SET', 'id': str(uuid4())},
         ]
         one = mock.MagicMock()
         one.alyx.get.side_effect = lambda *args, **kwargs: {'qc': spec.QC.NOT_SET.name, 'json': {'extended_qc': None}}
@@ -107,10 +121,18 @@ class TestDatasetQC(unittest.TestCase):
         task_qc_results = (spec.QC.CRITICAL, {}, _create_test_qc_outcomes())  # Inject some toy trials QC results
         with mock.patch.object(qc, 'compute_session_status', return_value=task_qc_results):
             out = qcmetrics.update_dataset_qc(qc, registered_datasets.copy(), one, override=False)
-            self.assertEqual(3, len(out))
-            self.assertEqual(['CRITICAL', 'PASS', 'PASS'], [x['qc'] for x in out])
+            self.assertEqual(4, len(out))
+            self.assertEqual(['CRITICAL', 'PASS', 'PASS', 'FAIL'], [x['qc'] for x in out])
         # Check extended qc
-        extended_qc = one.alyx.json_field_update.call_args.kwargs.get('data', {}).get('extended_qc', {})
+        extended_qcs = {
+            c.kwargs['uuid']: c.kwargs['data']['extended_qc']
+            for c in one.alyx.json_field_update.call_args_list
+            if 'extended_qc' in c.kwargs.get('data', {})
+        }
+        # The wheel position dataset QC should record which checks determined its value
+        expected = {'_task_wheel_discontinuities': spec.QC.FAIL, '_task_wheel_integrity': spec.QC.WARNING}
+        self.assertEqual(expected, extended_qcs[registered_datasets[3]['id']])
+        extended_qc = extended_qcs[registered_datasets[0]['id']]
         # Check a few of the fields
         self.assertEqual(spec.QC.WARNING, extended_qc.get('stimOn_times'))
         self.assertEqual(spec.QC.CRITICAL, extended_qc.get('intervals'))
@@ -557,6 +579,45 @@ class TestTaskMetrics(TaskQCTestData):
         metric, passed = qcmetrics.check_wheel_integrity(self.data, re_encoding='X1')
         self.assertFalse(passed[idx].any())
 
+    def test_check_wheel_integrity_counter_sampled(self):
+        """Test check_wheel_integrity with an encoder counter sampled at a fixed rate (e.g. Timeline)."""
+        fs = 1000  # DAQ sample rate
+        resolution = 2 * np.pi / 1024 / 4  # X4 encoding
+        # Wheel turning at 3 rad/s, i.e. ~2 ticks per sample, sampled only where the counter changes
+        ts = np.arange(1000) / fs
+        pos = np.round(3 * ts / resolution) * resolution
+        changed = np.r_[True, np.diff(pos) != 0]
+        data = {'wheel_timestamps': ts[changed], 'wheel_position': pos[changed]}
+        # Multi-tick steps fail when assuming edge extracted data
+        _, passed = qcmetrics.check_wheel_integrity(data, re_encoding='X4')
+        self.assertLess(passed.mean(), 0.5)
+        # The steps are accurate for counter sampled data
+        metric, passed = qcmetrics.check_wheel_integrity(data, re_encoding='X4', wheel_sample_rate=fs)
+        self.assertTrue(np.all(passed))
+        np.testing.assert_allclose(np.median(metric), 3, rtol=0.1)  # velocity in rad/s
+
+        # Insert an implausible jump and a non-increasing timestamp
+        data['wheel_position'][100:] += 10 * np.pi
+        data['wheel_timestamps'][200] = data['wheel_timestamps'][199]
+        metric, passed = qcmetrics.check_wheel_integrity(data, re_encoding='X4', wheel_sample_rate=fs)
+        np.testing.assert_array_equal([99, 199], np.flatnonzero(~passed))
+        self.assertEqual(np.inf, metric[199])
+
+    def test_check_wheel_discontinuities(self):
+        metric, passed = qcmetrics.check_wheel_discontinuities(self.data)
+        self.assertIs(passed, True)
+        self.assertEqual(self.data['wheel_position'].size - 1, metric.size)
+
+        # Simulate an unaccounted for counter underflow, i.e. a jump of 2^32 - 2 ticks
+        resolution = 2 * np.pi / 1024
+        self.data['wheel_position'][100:] += (2**32 - 2) * resolution
+        metric, passed = qcmetrics.check_wheel_discontinuities(self.data)
+        self.assertIs(passed, False)
+        self.assertEqual(1, np.sum(metric >= 2 * np.pi))
+        # As a session-level check, a single jump should fail the session
+        outcome = qcmetrics.TaskQC.thresholding(float(passed), qcmetrics.BWM_CRITERIA['default'])
+        self.assertIs(outcome, spec.QC.FAIL)
+
     def test_check_n_trial_events(self):
         metric, passed = qcmetrics.check_n_trial_events(self.data)
         self.assertTrue(np.all(passed == 1.0) and np.all(metric))
@@ -605,23 +666,87 @@ class TestTaskMetrics(TaskQCTestData):
         self.assertEqual(0.75, np.nanmean(passed))
 
     def test_check_iti_delays(self):
-        metric, passed = qcmetrics.check_iti_delays(self.data, subtract_pauses=True)
+        # NB: The test data have a 0.5 s ITI
+        metric, passed = qcmetrics.check_iti_delays(self.data, subtract_pauses=True, iti_delay_secs=0.5)
         # We want the metric to return positive values that are close to 0.1, given the test data
         self.assertTrue(np.allclose(metric[:-1], 1e-2, atol=0.001), 'failed to return correct metric')
         self.assertTrue(np.isnan(metric[-1]), 'last trial should be NaN')
         self.assertTrue(np.all(passed))
         # Paused trials should fail when subtract_pauses is False
         pauses = self.data['pause_duration'][:-1]
-        metric, passed = qcmetrics.check_iti_delays(self.data, subtract_pauses=False)
+        metric, passed = qcmetrics.check_iti_delays(self.data, subtract_pauses=False, iti_delay_secs=0.5)
         self.assertTrue(np.allclose(metric[:-1], pauses + 1e-2, atol=0.001))
         self.assertFalse(np.any(passed[:-1][pauses > 0]))
         # Mess up a trial
         id = 3
         self.data['intervals'][id + 1, 0] += 0.5  # Next trial starts 0.5 sec later
-        metric, passed = qcmetrics.check_iti_delays(self.data, subtract_pauses=True)
+        metric, passed = qcmetrics.check_iti_delays(self.data, subtract_pauses=True, iti_delay_secs=0.5)
         n_trials = len(self.data['stimOff_times']) - 1  # Last trial NaN here
         expected = (n_trials - 1) / n_trials
-        self.assertTrue(expected, np.nanmean(passed))
+        self.assertAlmostEqual(expected, np.nanmean(passed))
+
+    def test_check_iti_delays_expected_duration(self):
+        """Test check_iti_delays with the intended 1 s ITI."""
+        # The test data have a 0.5 s ITI and should fail with the default intended ITI of 1 s
+        _, passed = qcmetrics.check_iti_delays(self.data, subtract_pauses=True)
+        self.assertFalse(np.any(passed[:-1]), 'expected 0.5 s ITI to fail')
+        self.data['intervals'][1:, 0] += 0.5  # Next trials start 0.5 sec later, i.e. ~1 s ITI
+        metric, passed = qcmetrics.check_iti_delays(self.data, subtract_pauses=True)
+        self.assertTrue(np.allclose(metric[:-1], 1e-2, atol=0.001))
+        self.assertTrue(np.all(passed[:-1]))
+        # The tolerance is 10% of the expected ITI, i.e. 100 ms
+        self.data['intervals'][1:, 0] += 0.08
+        _, passed = qcmetrics.check_iti_delays(self.data, subtract_pauses=True)
+        self.assertTrue(np.all(passed[:-1]))
+        self.data['intervals'][1:, 0] += 0.02
+        _, passed = qcmetrics.check_iti_delays(self.data, subtract_pauses=True)
+        self.assertFalse(np.any(passed[:-1]))
+        # imagingChoiceWorld has an intended ITI of 1.5 s
+        self.data['intervals'][1:, 0] += 0.4  # ~1.51 s ITI
+        _, passed = qcmetrics.check_iti_delays(self.data, subtract_pauses=True, iti_delay_secs=1.5)
+        self.assertTrue(np.all(passed[:-1]))
+
+    def test_get_iti_delay_secs(self):
+        """Test get_iti_delay_secs function."""
+        # Prior to v8.30.0 the intended ITI is 1 s, or ITI_DELAY_SECS if longer
+        cases = (
+            ({'IBLRIG_VERSION': '8.29.5', 'ITI_DELAY_SECS': 0.5, 'DEAD_TIME': 0.5}, 1.0),
+            ({'IBLRIG_VERSION': '8.15.5', 'ITI_DELAY_SECS': 1}, 1.0),
+            ({'IBLRIG_VERSION': '8.29.5', 'ITI_DELAY_SECS': 1.5, 'DEAD_TIME': 0.5}, 1.5),  # imagingChoiceWorld
+            ({'IBLRIG_VERSION': '7.2.3'}, 1.0),
+            ({'IBLRIG_VERSION': None, 'ITI_DELAY_SECS': 1.5}, 1.5),
+            # Pre-releases of the fix version, and missing or invalid versions
+            ({'IBLRIG_VERSION': '8.30.0a0', 'ITI_DELAY_SECS': 0.5}, 1.0),
+            ({'IBLRIG_VERSION': '', 'ITI_DELAY_SECS': 0.5}, 1.0),
+            ({'IBLRIG_VERSION': 'foo', 'ITI_DELAY_SECS': 0.5}, 1.0),
+            ({}, 1.0),
+            # From v8.30.0 the ITI_DELAY_SECS parameter is the ITI
+            ({'IBLRIG_VERSION': '8.30.0'}, 1.0),
+            ({'IBLRIG_VERSION': '8.30.0', 'ITI_DELAY_SECS': 1.0}, 1.0),
+            ({'IBLRIG_VERSION': '8.30.1', 'ITI_DELAY_SECS': 1.5}, 1.5),
+            ({'IBLRIG_VERSION': '9.0.0', 'ITI_DELAY_SECS': 0.8}, 0.8),
+        )
+        for settings, expected in cases:
+            with self.subTest(**settings):
+                self.assertEqual(expected, qcmetrics.get_iti_delay_secs(settings))
+
+    def test_compute_iti_delay_secs(self):
+        """Test TaskQC.compute passes the expected ITI to the checks."""
+        qc = qcmetrics.TaskQC('/foo/subject/2020-01-01/001', one=mock.MagicMock(offline=True))
+        settings = {'IBLRIG_VERSION': '8.30.0', 'ITI_DELAY_SECS': 1.5, 'STIM_GAIN': 4.0}
+        qc.extractor = Bunch({
+            'data': self.data,
+            'settings': settings,
+            'frame_ttls': None,
+            'audio_ttls': None,
+            'wheel_encoding': 'X1',
+        })
+        with mock.patch.object(qc, 'get_bpodqc_metrics_frame') as get_metrics:
+            qc.compute()
+            self.assertEqual(1.5, get_metrics.call_args.kwargs['iti_delay_secs'])
+            settings.update(IBLRIG_VERSION='8.29.5', ITI_DELAY_SECS=0.5)
+            qc.compute()
+            self.assertEqual(1.0, get_metrics.call_args.kwargs['iti_delay_secs'])
 
     @unittest.skip('not implemented')
     def test_check_frame_frequency(self):
@@ -691,6 +816,48 @@ class TestHabituationQC(unittest.TestCase):
         _, _, outcomes = self.qc.compute_session_status()
         if self.qc.passed['_task_habituation_time'] is None:
             self.assertEqual(outcomes['_task_habituation_time'], spec.QC.NOT_SET)
+
+    def test_compute_iti_delays(self):
+        """Test the habituation ITI check for the iblrig >= v8.30.0 state machine.
+
+        From this version the grey screen period occurs at the end of the trial and its duration is
+        determined by the ITI_DELAY_SECS task parameter. The next trial begins with the stimulus
+        onset trigger.
+        """
+        data = self.qc.extractor.data
+        n = data['intervals'].shape[0]
+        trigg_delay = 1e-4
+        # Each trial ends with a 0.5 s exit_state, followed by ~0.5 s between trials
+        durations = np.random.normal(size=(n,)) + 12
+        starts = np.r_[0, np.cumsum(durations + 0.51)[:-1]]
+        ends = starts + durations
+        data['intervals'] = np.c_[starts, ends]
+        data['stimOnTrigger_times'] = starts
+        data['stimOn_times'] = starts + 0.15  # stimulus onset delay
+        data['goCueTrigger_times'] = data['stimOn_times']
+        data['goCue_times'] = data['goCueTrigger_times'] + trigg_delay
+        data['stimCenterTrigger_times'] = ends - 1.6
+        data['stimCenter_times'] = data['stimCenterTrigger_times'] + trigg_delay
+        data['feedback_times'] = data['valveOpen_times'] = data['stimCenterTrigger_times'] + 0.5
+        data['stimOffTrigger_times'] = ends - 0.6
+        data['stimOff_times'] = data['itiIn_times'] = ends - 0.5
+
+        # Prior to v8.30.0 the ITI is measured until the next stimulus onset and is expected to be 1 s
+        self.qc.extractor.settings = {'IBLRIG_VERSION': '8.29.0', 'ITI_DELAY_SECS': 0.5}
+        self.qc.compute(namespace='task_00')
+        np.testing.assert_array_almost_equal(np.full(n - 1, 0.16), self.qc.metrics['_task_00_iti_delays'][:-1])
+        np.testing.assert_array_equal(np.r_[np.zeros(n - 1), np.nan], self.qc.passed['_task_00_iti_delays'])
+
+        # From v8.30.0 the ITI is measured until the next trial start and should equal ITI_DELAY_SECS
+        self.qc.extractor.settings = {'IBLRIG_VERSION': '8.30.0', 'ITI_DELAY_SECS': 1.0}
+        self.qc.compute(namespace='task_00')
+        np.testing.assert_array_almost_equal(np.full(n - 1, 0.01), self.qc.metrics['_task_00_iti_delays'][:-1])
+        np.testing.assert_array_equal(np.r_[np.ones(n - 1), np.nan], self.qc.passed['_task_00_iti_delays'])
+        # The criteria should be set for the correct namespace
+        self.assertEqual({'PASS': 0.99, 'WARNING': 0}, self.qc.criteria['_task_00_iti_delays'])
+        _, results, outcomes = self.qc.compute_session_status()
+        self.assertEqual(1.0, results['_task_00_iti_delays'])
+        self.assertEqual(spec.QC.PASS, outcomes['_task_00_iti_delays'])
 
 
 class TestTaskQCWithCustomCriteria(TaskQCTestData):
