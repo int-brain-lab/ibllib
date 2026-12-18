@@ -39,6 +39,21 @@ If you are using this dataset for your research please cite the [Brain Wide Map 
 Note: The section [Overview of the Data](#overview-of-the-data) contains the latest numbers released.
 To receive a notification that we released new datasets, please fill up [this form](https://forms.gle/9ex2vL1JwV4QXnf98)
 
+### 2026-Q4
+
+#### fixed
+- Probe sync lag: in 17 insertions recorded with SpikeGLX versions older than 2022-10-12, the probe sync file misses its first sync pulses. The spikes of these insertions were shifted against behaviour by a multiple of 0.5 s. The probe sync and `spikes.times` were recomputed and released as revision `2026-12-14`, now the default. The previous files remain available under their earlier revision and carry a data notice. **If you analysed spike times of these insertions, clear your cache and reload them.** The details and the list of insertions are in [this issue](https://github.com/int-brain-lab/iblalyx/issues/186).
+
+The dated tag `2026_Q4_IBL_et_al_BWM` holds the full release as of this update, earlier releases included.
+
+### 2026-Q3
+
+#### added
+- Paw states from [Lightning Action](https://github.com/paninski-lab/lightning-action) (`alf/lightningaction/_ibl_{left,right}Camera.pawstates.pqt`) for 366 sessions, released for the ACNEI course (tag `2026_Q3_ACNEI_BWM_pawstates`).
+
+#### fixed
+- Refined alignments: the channel and electrode site locations (`channels.mlapdv`, `channels.brainLocationIds_ccf_2017`, `electrodeSites.mlapdv`, `electrodeSites.brainLocationIds_ccf_2017`) of 25 insertions whose histology alignment was refined after the initial release (tag `2026_Q3_IBL_et_al_BWM_refined_alignments`).
+
 ### 2025-Q4
 
 #### fixed
