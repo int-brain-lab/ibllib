@@ -39,10 +39,17 @@ If you are using this dataset for your research please cite the [Brain Wide Map 
 Note: The section [Overview of the Data](#overview-of-the-data) contains the latest numbers released.
 To receive a notification that we released new datasets, please fill up [this form](https://forms.gle/9ex2vL1JwV4QXnf98)
 
+### 2027-Q1
+
+#### fixed
+- Probe sync glitches: in 5 insertions (NR_0031 2023-07-14 probe00 and probe01, ZFM-02368 2021-06-01 probe00 and probe01, PL017 2021-11-09 probe00), a glitch in the probe or nidq sync during the recording (dropped or duplicated sync pulses, a spurious pulse) broke the synchronisation from that point on: spike times after the glitch were off against behaviour by up to 3.2 s. The probe sync, `spikes.times` and `passingSpikes.table.pqt` were recomputed and released as revision `2026-12-21`, now the default. The previous files remain available under their earlier revision and carry a data notice. **If you analysed spike times of these insertions, clear your cache and reload them.** The Brain Wide Map loader `brainwidemap.bwm_loading.load_good_units` loads `revision='2024-05-06'` by default to reproduce the paper: pass `revision=None` to load the corrected spike times. The details are in [this issue](https://github.com/int-brain-lab/lfpack/issues/8).
+
+The dated tag `2027_Q1_IBL_et_al_BWM` holds the full release as of this update, earlier releases included.
+
 ### 2026-Q4
 
 #### fixed
-- Probe sync lag: in 17 insertions recorded with SpikeGLX versions older than 2022-10-12, the probe sync file misses its first sync pulses. The spikes of these insertions were shifted against behaviour by a multiple of 0.5 s. The probe sync and `spikes.times` were recomputed and released as revision `2026-12-14`, now the default. The previous files remain available under their earlier revision and carry a data notice. **If you analysed spike times of these insertions, clear your cache and reload them.** The details and the list of insertions are in [this issue](https://github.com/int-brain-lab/iblalyx/issues/186).
+- Probe sync lag: in 17 insertions recorded with SpikeGLX versions older than 2022-10-12, the probe sync file misses its first sync pulses. The spikes of these insertions were shifted against behaviour by a multiple of 0.5 s. The probe sync, `spikes.times` and `passingSpikes.table.pqt` (the spikes of the good units) were recomputed and released as revision `2026-12-14`, now the default. The previous files remain available under their earlier revision and carry a data notice. **If you analysed spike times of these insertions, clear your cache and reload them.** The details and the list of insertions are in [this issue](https://github.com/int-brain-lab/iblalyx/issues/186). The Brain Wide Map loader `brainwidemap.bwm_loading.load_good_units` loads `revision='2024-05-06'` by default to reproduce the paper: pass `revision=None` to load the corrected spike times.
 
 The dated tag `2026_Q4_IBL_et_al_BWM` holds the full release as of this update, earlier releases included.
 

@@ -54,6 +54,12 @@ If you use this dataset in your research, please cite:
 
 ## Data release notes and changelog
 
+### 2027 Q1: corrected spike times
+
+Probe sync glitches: in 5 insertions (PL015 2022-02-18 probe00, PL015 2022-07-20 probe00, PL019 2022-04-22 probe00 and probe01, ibl_witten_13 2019-11-25 probe01), a glitch in the probe or nidq sync during the recording (dropped or duplicated sync pulses, a spurious pulse) broke the synchronisation from that point on: spike times after the glitch were off against behaviour by up to 17 s. The probe sync, `spikes.times` and `passingSpikes.table.pqt` were recomputed and released as revision `2026-12-21`, now the default. The previous files remain available under their earlier revision and carry a data notice. **If you analysed spike times of these insertions, clear your cache and reload them.** The details are in [this issue](https://github.com/int-brain-lab/lfpack/issues/8).
+
+The dated tag `2027_Q1_IBL_et_al_ElectRA` holds the full release as of this update, the 2026 Q4 release included.
+
 ### 2026 Q4: initial release
 
 Raw and processed electrophysiology, behaviour and synchronised video of the 323 atlas insertions that were in no earlier public release.
