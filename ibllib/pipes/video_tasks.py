@@ -9,7 +9,7 @@ import cv2
 import pandas as pd
 import numpy as np
 
-from ibllib.qc.dlc import DlcQC, LpQC
+from ibllib.qc.dlc import DlcQC, LpQC, MightyMouseQC
 from ibllib.io import ffmpeg, raw_daq_loaders
 from ibllib.pipes import base_tasks
 from ibllib.io.video import get_video_meta
@@ -20,7 +20,7 @@ from ibllib.qc.camera import run_all_qc as run_camera_qc, CameraQC
 from ibllib.misc import check_nvidia_driver
 from ibllib.io.video import label_from_path, assert_valid_label
 from ibllib.plots.snapshot import ReportSnapshot
-from ibllib.plots.figures import dlc_qc_plot, lp_qc_plot, load_pawstates_qc_data, pawstates_qc_plot
+from ibllib.plots.figures import dlc_qc_plot, lp_qc_plot, mm_qc_plot, load_pawstates_qc_data, pawstates_qc_plot
 from brainbox.behavior.dlc import likelihood_threshold, get_licks, get_pupil_diameter, get_smooth_pupil_diameter
 
 _logger = logging.getLogger('ibllib')
@@ -1200,6 +1200,208 @@ class LightningAction(base_tasks.VideoTask):
             self.status = -1
 
         return actual_outputs
+
+
+class MightyMouse(base_tasks.VideoTask):
+    """
+    Run an ensemble of Mighty Mouse pose networks on the side camera videos.
+
+    Only the left and right cameras are supported; a requested body camera is ignored.
+    """
+
+    gpu = 1
+    io_charge = 100
+    level = 2
+    force = True
+    job_size = 'large'
+    env = 'litpose'  # iblvideo's `pose` extra provides both Lightning Pose and Mighty Mouse
+
+    lpenv = Path.home().joinpath('Documents', 'PYTHON', 'envs', 'litpose', 'bin', 'activate')
+    scripts = Path.home().joinpath('Documents', 'PYTHON', 'iblscripts', 'deploy', 'serverpc', 'litpose')
+
+    def __init__(self, session_path, cameras, **kwargs):
+        super().__init__(session_path, cameras=[cam for cam in cameras if cam != 'body'], **kwargs)
+
+    @property
+    def signature(self):
+        signature = {
+            'input_files': [(f'_iblrig_{cam}Camera.raw.mp4', self.device_collection, True) for cam in self.cameras],
+            'output_files': [(f'_ibl_{cam}Camera.mightyMouse.pqt', 'alf', True) for cam in self.cameras],
+        }
+
+        return signature
+
+    def _check_env(self):
+        """Check that scripts are present, env can be activated and get iblvideo version"""
+        assert len(list(self.scripts.rglob('run_mightymouse.*'))) == 2, (
+            f'Scripts run_mightymouse.sh and run_mightymouse.py do not exist in {self.scripts}'
+        )
+        assert self.lpenv.exists(), f'environment does not exist in assumed location {self.lpenv}'
+        command2run = f"source {self.lpenv}; python -c 'import iblvideo; print(iblvideo.__version__)'"
+        process = subprocess.Popen(
+            command2run, shell=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, executable='/bin/bash'
+        )
+        info, error = process.communicate()
+        if process.returncode != 0:
+            raise AssertionError(f'environment check failed\n{error.decode("utf-8")}')
+        version = info.decode('utf-8').strip().split('\n')[-1]
+        return version
+
+    def _run(self, overwrite=True, **kwargs):
+
+        # Gather video files
+        self.session_path = Path(self.session_path)
+        mp4_files = [
+            self.session_path.joinpath(self.device_collection, f'_iblrig_{cam}Camera.raw.mp4')
+            for cam in self.cameras
+            if self.session_path.joinpath(self.device_collection, f'_iblrig_{cam}Camera.raw.mp4').exists()
+        ]
+
+        labels = [label_from_path(x) for x in mp4_files]
+        _logger.info(f'Running on {labels} videos')
+
+        # Check the environment
+        self.version = self._check_env()
+        _logger.info(f'iblvideo version {self.version}')
+
+        # If all results exist and overwrite is False, skip computation
+        expected_outputs_present, expected_outputs = self.assert_expected(self.output_files, silent=True)
+        if overwrite is False and expected_outputs_present is True:
+            return expected_outputs
+
+        # Else, loop over videos
+        actual_outputs = []
+        for label, mp4_file in zip(labels, mp4_files):
+            # Catch exceptions so that the other cams can still run but set status to Errored
+            try:
+                # Check that the GPU is (still) accessible
+                check_nvidia_driver()
+                # Check that the video can be loaded
+                if not LightningPose._video_intact(mp4_file):
+                    _logger.error(f'Corrupt raw video file {mp4_file}')
+                    self.status = -1
+                    continue
+
+                t0 = time.time()
+                _logger.info(f'Running Mighty Mouse on {label}Camera.')
+                command2run = f'{self.scripts.joinpath("run_mightymouse.sh")} {str(self.lpenv)} {mp4_file} {overwrite}'
+                _logger.info(command2run)
+                process = subprocess.Popen(
+                    command2run,
+                    shell=True,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    executable='/bin/bash',
+                )
+                info, error = process.communicate()
+                if process.returncode != 0:
+                    error_str = error.decode('utf-8').strip()
+                    _logger.error(
+                        f'Mighty Mouse failed for {label}Camera.\n\n'
+                        f'++++++++ Output of subprocess for debugging ++++++++\n\n'
+                        f'{error_str}\n'
+                        f'++++++++++++++++++++++++++++++++++++++++++++\n'
+                    )
+                    self.status = -1
+                    continue
+                _logger.info(f'{label} camera took {(time.time() - t0)} seconds')
+                actual_outputs.append(next(self.session_path.joinpath('alf').glob(f'_ibl_{label}Camera.mightyMouse*.pqt')))
+
+            except BaseException:
+                _logger.error(traceback.format_exc())
+                self.status = -1
+                continue
+
+        # catch here if there are no raw videos present
+        if len(actual_outputs) == 0:
+            _logger.info('Did not find any videos for this session')
+            actual_outputs = None
+            self.status = -1
+
+        return actual_outputs
+
+
+class PostMightyMouse(base_tasks.VideoTask):
+    """
+    Run QC on Mighty Mouse traces and create the QC plot.
+
+    Unlike `PostLP` this task creates no datasets: lick times and pupil diameters are left to the
+    Lightning Pose outputs.
+    """
+
+    io_charge = 90
+    level = 3
+    force = True
+
+    def __init__(self, session_path, cameras, **kwargs):
+        super().__init__(session_path, cameras=[cam for cam in cameras if cam != 'body'], **kwargs)
+        self.trials_collection = kwargs.get('trials_collection', 'alf')
+
+    @property
+    def signature(self):
+        return {
+            'input_files': [(f'_ibl_{cam}Camera.mightyMouse.pqt', 'alf', True) for cam in self.cameras]
+            + [(f'_ibl_{cam}Camera.times.npy', 'alf', True) for cam in self.cameras]
+            # the following are used by the plot; panels are skipped if they are missing
+            + [(f'{cam}ROIMotionEnergy.position.npy', 'alf', False) for cam in self.cameras]
+            + [(f'{cam}Camera.ROIMotionEnergy.npy', 'alf', False) for cam in self.cameras]
+            + [
+                ('_ibl_trials.table.pqt', self.trials_collection, False),
+                ('_ibl_wheel.position.npy', self.trials_collection, False),
+                ('_ibl_wheel.timestamps.npy', self.trials_collection, False),
+            ],
+            'output_files': [],
+        }
+
+    def _run(self, run_qc=True, plot_qc=True, **kwargs):
+        """
+        Run the PostMightyMouse task.
+
+        The plot (mm_qc_plot.png) is saved in session_path/snapshot and uploaded to Alyx as a note.
+
+        :param run_qc: bool, whether to run the Mighty Mouse QC (default is True)
+        :param plot_qc: bool, whether to create the mm_qc_plot (default is True)
+        """
+        if run_qc:
+            for cam in self.cameras:
+                # Catch unforeseen exceptions and move on to next cam
+                try:
+                    times_file = next(self.session_path.joinpath('alf').rglob(f'_ibl_{cam}Camera.times.*npy'), None)
+                    if times_file is None or np.load(times_file).shape[0] == 0:
+                        _logger.error(f'No camera.times for {cam} camera. Skipping QC')
+                        self.status = -1
+                        continue
+                    # Setting download_data to False because at this point the data should be there
+                    qc = MightyMouseQC(self.session_path, side=cam, one=self.one, download_data=False)
+                    qc.run(update=True)
+                except Exception:
+                    _logger.error(traceback.format_exc())
+                    self.status = -1
+
+        if plot_qc:
+            _logger.info('Creating Mighty Mouse QC plot')
+            try:
+                session_id = self.one.path2eid(self.session_path)
+                fig_path = self.session_path.joinpath('snapshot', 'mm_qc_plot.png')
+                fig_path.parent.mkdir(parents=True, exist_ok=True)
+                fig = mm_qc_plot(
+                    self.session_path,
+                    one=self.one,
+                    cameras=self.cameras,
+                    device_collection=self.device_collection,
+                    trials_collection=self.trials_collection,
+                )
+                fig.savefig(fig_path)
+                fig.clf()
+                snp = ReportSnapshot(self.session_path, session_id, one=self.one)
+                snp.outputs = [fig_path]
+                snp.register_images(widths=['orig'], function=str(mm_qc_plot.__module__) + '.' + str(mm_qc_plot.__name__))
+            except Exception:
+                _logger.error('Could not create and/or upload Mighty Mouse QC Plot')
+                _logger.error(traceback.format_exc())
+                self.status = -1
+
+        return []
 
 
 class PostLightningAction(base_tasks.VideoTask):

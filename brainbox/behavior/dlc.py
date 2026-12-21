@@ -47,6 +47,21 @@ def valid_feature(x: str):
     return False
 
 
+def mighty_mouse_keypoints(camera):
+    """
+    Mighty Mouse keypoints that stand in for the Lightning Pose ones in QC and plots.
+
+    Mighty Mouse keypoint names are anatomical: the eye facing the left (right) camera is the left
+    (right) eye. The paw nearer to the camera is the wrist on the same side as the camera.
+
+    :param camera: camera name, 'left' or 'right'
+    :return: list of keypoint names
+    """
+    if camera not in ('left', 'right'):
+        raise NotImplementedError("camera has to be 'left' or 'right'")
+    return ['nose_tip', 'wrist_left', 'wrist_right', f'pupil_center_{camera}', 'tongue_end_left', 'tongue_end_right']
+
+
 def likelihood_threshold(dlc, threshold=0.9):
     """Set dlc points with likelihood less than threshold to nan.
 
@@ -270,6 +285,13 @@ def plot_trace_on_frame(frame, dlc_df, cam):
         'pupil_top_r': '#FF6692',
         'tongue_end_l': '#B6E880',
         'tongue_end_r': '#FF97FF',
+        # Mighty Mouse keypoints
+        'wrist_left': '#00CC96',
+        'wrist_right': '#EF553B',
+        'pupil_center_left': '#FF6692',
+        'pupil_center_right': '#FF6692',
+        'tongue_end_left': '#B6E880',
+        'tongue_end_right': '#FF97FF',
     }
     # Threshold the dlc traces
     dlc_df = likelihood_threshold(dlc_df)
@@ -294,7 +316,9 @@ def plot_trace_on_frame(frame, dlc_df, cam):
     # For left and right cam plot whisker pad rectangle
     # heuristic: square with side length half the distance between nose and pupil and anchored on midpoint
     p_nose = np.array(dlc_df[['nose_tip_x', 'nose_tip_y']].mean())
-    p_pupil = np.array(dlc_df[['pupil_top_r_x', 'pupil_top_r_y']].mean())
+    # Mighty Mouse tracks the pupil center rather than the pupil outline
+    pupil = 'pupil_top_r' if 'pupil_top_r_x' in dlc_df.keys() else f'pupil_center_{cam}'
+    p_pupil = np.array(dlc_df[[f'{pupil}_x', f'{pupil}_y']].mean())
     p_anchor = np.mean([p_nose, p_pupil], axis=0)
     dist = np.linalg.norm(p_nose - p_pupil)
     rect = matplotlib.patches.Rectangle(
@@ -316,9 +340,16 @@ def plot_trace_on_frame(frame, dlc_df, cam):
     ax_ins.set_ylim(int(p_pupil[1] + 38 * RESOLUTION[cam] / 2), int(p_pupil[1] - 28 * RESOLUTION[cam] / 2))
     ax_ins.axis('off')
     # Plot tongue region zoom
-    p1 = np.array(dlc_df[['tube_top_x', 'tube_top_y']].mean())
-    p2 = np.array(dlc_df[['tube_bottom_x', 'tube_bottom_y']].mean())
-    p_tongue = np.nanmean([p1, p2], axis=0)
+    # center on the water spout if it is tracked, otherwise on the tongue itself
+    anchors = ['tube_top', 'tube_bottom'] if 'tube_top_x' in dlc_df.keys() else ['tongue_end_left', 'tongue_end_right']
+    p1, p2 = [np.array(dlc_df[[f'{a}_x', f'{a}_y']].mean()) for a in anchors]
+    with warnings.catch_warnings():
+        warnings.simplefilter('ignore', category=RuntimeWarning)
+        p_tongue = np.nanmean([p1, p2], axis=0)
+    if np.any(np.isnan(p_tongue)):
+        plt.sca(ax)
+        plt.title(f'{cam.capitalize()} camera')
+        return ax
     inset_anchor = 0 if cam == 'left' else 0.5
     ax_ins = ax.inset_axes([inset_anchor, -0.5, 0.5, 0.5])
     ax_ins.imshow(frame, cmap='gray', origin='upper')

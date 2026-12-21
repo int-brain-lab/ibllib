@@ -33,6 +33,9 @@ from brainbox.behavior.dlc import (
     plot_motion_energy_hist,
     plot_speed_hist,
     plot_pupil_diameter_hist,
+    get_feature_event_times,
+    likelihood_threshold,
+    mighty_mouse_keypoints,
 )
 from brainbox.behavior.pawstates import (
     extract_pawstate_plot_data,
@@ -52,6 +55,7 @@ from brainbox.ephys_plots import image_lfp_spectrum_plot, image_rms_plot, plot_b
 from brainbox.io.one import SpikeSortingLoader
 from brainbox.behavior import training
 from iblutil.numerical import ismember
+from iblutil.util import Bunch
 from ibllib.plots import Density
 
 
@@ -846,6 +850,45 @@ def lp_qc_plot(
     return fig
 
 
+def _mighty_mouse_licks(data, cameras):
+    """
+    Compute lick times from the Mighty Mouse tongue keypoints of all cameras.
+
+    :param data: dict with '{cam}_mightyMouse' dataframes and '{cam}_times' arrays
+    :param cameras: camera names
+    :return: Bunch with the sorted lick 'times', or None if they cannot be computed
+    """
+    features = [f'tongue_end_{side}_{coord}' for side in ['left', 'right'] for coord in ['x', 'y']]
+    licks = []
+    for cam in cameras:
+        pose, times = data.get(f'{cam}_mightyMouse'), data.get(f'{cam}_times')
+        if pose is None or times is None or len(times) < len(pose):
+            continue
+        licks.append(get_feature_event_times(likelihood_threshold(pose.copy()), times, features))
+    return Bunch(times=np.sort(np.concatenate(licks))) if licks else None
+
+
+def mm_qc_plot(session_path, one=None, device_collection='raw_video_data', cameras=('left', 'right'), trials_collection='alf'):
+    """
+    Creates the Mighty Mouse QC plot, the counterpart of the Lightning Pose one.
+
+    Mighty Mouse only runs on the side cameras and does not track the pupil outline, so there is
+    no pupil diameter panel. Lick times are computed from the Mighty Mouse tongue keypoints.
+
+    :params session_path: Path to session data on disk
+    :params one: ONE instance, if None is given, default ONE is instantiated
+    :returns: Matplotlib figure
+    """
+    return pose_qc_plot(
+        session_path=session_path,
+        one=one,
+        device_collection=device_collection,
+        cameras=[cam for cam in cameras if cam != 'body'],
+        trials_collection=trials_collection,
+        tracker='mightyMouse',
+    )
+
+
 def pose_qc_plot(
     session_path,
     one=None,
@@ -922,7 +965,8 @@ def pose_qc_plot(
         # Other camera associated data
         for feat in [tracker, 'times', 'features', 'ROIMotionEnergy']:
             # Check locally first, then try to load from alyx, if nothing works, set to None
-            if feat == 'features' and cam == 'body':  # this doesn't exist for body cam
+            # features don't exist for the body cam, and none are computed from Mighty Mouse traces
+            if feat == 'features' and (cam == 'body' or tracker == 'mightyMouse'):
                 continue
             local_file = list(session_path.joinpath('alf').glob(f'*{cam}Camera.{feat}*'))
             if len(local_file) > 0:
@@ -944,6 +988,13 @@ def pose_qc_plot(
     assert any(data[f'{cam}_{tracker}'] is not None for cam in cameras), f'No {tracker} data could be loaded, aborting.'
     assert any(data[f'{cam}_times'] is not None for cam in cameras), 'No camera times data could be loaded, aborting.'
 
+    if tracker == 'mightyMouse':
+        # only keep the counterparts of the Lightning Pose keypoints
+        for cam in cameras:
+            if data[f'{cam}_{tracker}'] is not None:
+                columns = [f'{k}_{c}' for k in mighty_mouse_keypoints(cam) for c in ['x', 'y', 'likelihood']]
+                data[f'{cam}_{tracker}'] = data[f'{cam}_{tracker}'][columns].copy()
+
     # Load session level data
     for alf_object, collection in zip(['trials', 'wheel', 'licks'], [trials_collection, trials_collection, 'alf']):
         try:
@@ -957,6 +1008,10 @@ def pose_qc_plot(
         except ALFObjectNotFound:
             logger.warning(f'Could not load {alf_object} object, some plots have to be skipped.')
             data[f'{alf_object}'] = None
+
+    # licks.times on disk come from another tracker, so compute them from the Mighty Mouse traces
+    if tracker == 'mightyMouse':
+        data['licks'] = _mighty_mouse_licks(data, cameras)
 
     # Simplify and clean up trials data
     if data['trials']:
@@ -1018,14 +1073,16 @@ def pose_qc_plot(
                 break
             fail = True
         if not fail:
+            # the same anatomical paw for both cameras; Mighty Mouse names it directly
             paw = 'r' if cam == 'left' else 'l'
+            paw_feature = 'wrist_left' if tracker == 'mightyMouse' else f'paw_{paw}'
             panels.append((
                 plot_speed_hist,
                 {
                     'dlc_df': data[f'{cam}_{tracker}'],
                     'cam_times': data[f'{cam}_times'],
                     'trials_df': data['trials'],
-                    'feature': f'paw_{paw}',
+                    'feature': paw_feature,
                     'cam': cam,
                 },
             ))
@@ -1072,6 +1129,8 @@ def pose_qc_plot(
                     'cam': cam,
                 },
             ))
+        elif tracker == 'mightyMouse':
+            panels.append((None, 'No pupil diameter\nfor Mighty Mouse'))
         else:
             panels.append((None, 'Data missing or corrupt\nPupil diameter'))
 

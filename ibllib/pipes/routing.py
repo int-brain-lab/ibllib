@@ -27,6 +27,7 @@ from pathlib import Path
 ROUTES = {
     'ibllib.pipes.video_tasks.DLC': 'dlc',
     'ibllib.pipes.video_tasks.LightningPose': 'litpose',
+    'ibllib.pipes.video_tasks.MightyMouse': 'litpose',
     'ibllib.pipes.video_tasks.LightningAction': 'litaction',
     'ibllib.pipes.ephys_tasks.SpikeSorting': 'iblsorter',
     'mpci': 'mpci',

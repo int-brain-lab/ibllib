@@ -1,4 +1,5 @@
 import unittest
+from unittest import mock
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -6,7 +7,7 @@ import numpy as np
 
 from one.api import ONE
 from ibllib.tests import TEST_DB
-from ibllib.qc.dlc import DlcQC, LpQC
+from ibllib.qc.dlc import DlcQC, LpQC, MightyMouseQC
 from ibllib.tests.fixtures import utils
 
 
@@ -188,6 +189,35 @@ class TestDlcQC(TestPoseQcBase, unittest.TestCase):
 class TestLpQC(TestPoseQcBase, unittest.TestCase):
     QC_CLASS = LpQC
     TRACKER = 'lightningPose'
+
+
+class TestMightyMouseQC(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tempdir = TemporaryDirectory()
+        self.addCleanup(self.tempdir.cleanup)
+        self.session_path = utils.create_fake_session_folder(self.tempdir.name)
+        utils.create_fake_alf_folder_pose_data(self.session_path, tracker='mightyMouse')
+        self.qc = MightyMouseQC(self.session_path, one=ONE(**TEST_DB), side='left', download_data=False)
+
+    def test_side_cameras_only(self):
+        with self.assertRaises(NotImplementedError):
+            MightyMouseQC(self.session_path, side='body', download_data=False)
+
+    def test_features_not_required(self):
+        self.assertFalse(any('features' in ds for ds in self.qc.dstypes['left']))
+
+    def test_check_lick_detection(self):
+        self.qc.data['pose_coords'] = {'tongue_end_left': np.ones((2, 10)), 'tongue_end_right': np.ones((2, 10))}
+        self.assertEqual('FAIL', self.qc.check_lick_detection())
+        self.qc.data['pose_coords']['tongue_end_left'] *= np.nan
+        self.assertEqual('PASS', self.qc.check_lick_detection())
+
+    def test_update_leaves_session_qc(self):
+        with mock.patch.object(self.qc, 'update_extended_qc') as update_extended_qc:
+            with mock.patch.object(self.qc.one.alyx, 'rest') as rest:
+                self.qc.update('FAIL', 'mightyMouseLeft')
+        update_extended_qc.assert_called_once_with({'mightyMouseLeft': 'FAIL'})
+        rest.assert_not_called()
 
 
 if __name__ == '__main__':

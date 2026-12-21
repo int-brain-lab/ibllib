@@ -8,6 +8,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [4.2.0] Unreleased
 
 ### Added
+- `video_tasks.MightyMouse` and `video_tasks.PostMightyMouse` tasks: Mighty Mouse pose estimation on the side cameras, and its QC and plot (not scheduled by the pipeline)
+- `qc.dlc.MightyMouseQC` and `plots.figures.mm_qc_plot`, the counterparts of the Lightning Pose QC and plot
 - `task_metrics.check_wheel_discontinuities`: flags wheel position jumps of a full revolution or more
 - `qc.base.return_qc_datasets`: decorator associating QC checks with the datasets they assess; the wheel QC checks now set the wheel dataset QC
 - Experiment description task entries may contain a 'protocol_period', used by `ephys_fpga.get_protocol_period` in place of the spacers

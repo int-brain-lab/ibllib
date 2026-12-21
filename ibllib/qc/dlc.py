@@ -1,5 +1,5 @@
 """Pose estimation QC
-This module runs a list of quality control metrics on the pose estimation traces (DLC or LP).
+This module runs a list of quality control metrics on the pose estimation traces (DLC, LP or Mighty Mouse).
 
 Example - Run DLC QC
     qc = DlcQC(eid, 'left', download_data=True)
@@ -7,6 +7,10 @@ Example - Run DLC QC
 
 Example - Run LP QC
     qc = LpQC(eid, 'left', download_data=True)
+    qc.run()
+
+Example - Run Mighty Mouse QC
+    qc = MightyMouseQC(eid, 'left', download_data=True)
     qc.run()
 
 Question:
@@ -21,10 +25,11 @@ import numpy as np
 
 from ibllib.qc import base
 import one.alf.io as alfio
+from one.alf import spec
 from one.alf.exceptions import ALFObjectNotFound
 from one.alf.spec import is_session_path
 from iblutil.util import Bunch
-from brainbox.behavior.dlc import insert_idx, SAMPLING, valid_feature
+from brainbox.behavior.dlc import insert_idx, mighty_mouse_keypoints, SAMPLING, valid_feature
 
 _log = logging.getLogger(__name__)
 
@@ -340,13 +345,90 @@ class LpQC(PoseQC):
         super().__init__(session_path_or_eid, side=side, tracker='lightningPose', ignore_checks=ignore_checks, **kwargs)
 
 
+class MightyMouseQC(PoseQC):
+    """A class for computing Mighty Mouse QC metrics.
+
+    Runs the same checks as `LpQC` on the Mighty Mouse counterparts of the Lightning Pose keypoints
+    (see `brainbox.behavior.dlc.mighty_mouse_keypoints`). Only the left and right cameras are
+    supported.
+
+    Outcomes are recorded in the extended QC only; they do not change the session QC.
+    """
+
+    def __init__(self, session_path_or_eid, side, ignore_checks=[], **kwargs):
+        """
+        :param session_path_or_eid: A session eid or path
+        :param side: The camera to run QC on, 'left' or 'right'
+        :param ignore_checks: Checks that won't count towards aggregate QC, but will be run and added to extended QC
+        :param log: A logging.Logger instance, if None the 'ibllib' logger is used
+        :param one: An ONE instance for fetching and setting the QC on Alyx
+        """
+        if side not in ('left', 'right'):
+            raise NotImplementedError("Mighty Mouse QC only runs on the 'left' and 'right' cameras")
+        super().__init__(session_path_or_eid, side=side, tracker='mightyMouse', ignore_checks=ignore_checks, **kwargs)
+        # no features (pupil diameter) are computed from Mighty Mouse traces
+        self.dstypes[side] = [ds for ds in self.dstypes[side] if 'features' not in ds]
+
+    def load_data(self, download_data: bool = None) -> None:
+        """Extract the data from data files
+
+        Data keys:
+            - camera_times (float array): camera frame timestamps extracted from frame headers
+            - pose_coords (dict): keys are the points traced by pose estimation, items are x-y
+                coordinates of these points over time, those with likelihood <0.9 set to NaN
+            - stimOn_times (float array): stimulus onset times
+
+        :param download_data: if True, any missing raw data is downloaded via ONE.
+        """
+        if download_data is not None:
+            self.download_data = download_data
+        if self.one and not self.one.offline:
+            self._ensure_required_data()
+
+        alf_path = self.session_path / 'alf'
+        cam_path = next(alf_path.rglob(f'*{self.side}Camera.times*')).parent
+        self.data['camera_times'] = alfio.load_object(cam_path, f'{self.side}Camera')['times']
+
+        pose_path = next(alf_path.rglob(f'*{self.side}Camera.{self.tracker}*')).parent
+        pose_df = alfio.load_object(pose_path, f'{self.side}Camera', namespace='ibl')[self.tracker]
+        pose_coords = {}
+        for t in mighty_mouse_keypoints(self.side):
+            idx = pose_df.loc[pose_df[f'{t}_likelihood'] < 0.9].index
+            pose_df.loc[idx, [f'{t}_x', f'{t}_y']] = np.nan
+            pose_coords[t] = np.array((pose_df[f'{t}_x'], pose_df[f'{t}_y']))
+        self.data['pose_coords'] = pose_coords
+
+        trial_path = next(alf_path.rglob('*trials.table*')).parent
+        self.data['stimOn_times'] = alfio.load_object(trial_path, 'trials', namespace='ibl')['stimOn_times']
+
+    def update(self, outcome=None, namespace='', **kwargs):
+        """Record the outcome in the extended QC, leaving the session QC untouched."""
+        self._outcome = spec.QC.validate(self.outcome if outcome is None else outcome)
+        if namespace:
+            self.update_extended_qc({namespace: self._outcome.name})
+        return self.outcome
+
+    def check_lick_detection(self):
+        """
+        Check if both of the two tongue edge points are less than 10 % NaN, indicating that
+        wrong points are detected (spout edge, mouth edge)
+        """
+        pose_coords = self.data['pose_coords']
+        nan_l = np.mean(np.isnan(pose_coords['tongue_end_left'][0]))
+        nan_r = np.mean(np.isnan(pose_coords['tongue_end_right'][0]))
+        if (nan_l < 0.1) and (nan_r < 0.1):
+            return 'FAIL'
+        return 'PASS'
+
+
 def run_all_qc(session, cameras=('left', 'right', 'body'), tracker='dlc', one=None, **kwargs):
     """Run DLC QC for all cameras
     Run the DLC QC for left, right and body cameras.
     :param session: A session path or eid.
     :param update: If True, QC fields are updated on Alyx.
     :param cameras: A list of camera names to perform QC on.
-    :param tracker: pose estimation algorithm to run QC on. Options are {'dlc', 'lightningPose'}
+    :param tracker: pose estimation algorithm to run QC on. Options are {'dlc', 'lightningPose', 'mightyMouse'}
+        ('mightyMouse' only supports the left and right cameras)
     :return: dict of DlcQC objects
     """
     qc = {}
@@ -356,5 +438,7 @@ def run_all_qc(session, cameras=('left', 'right', 'body'), tracker='dlc', one=No
             qc[camera] = DlcQC(session, side=camera, one=one, **kwargs)
         elif tracker in ['lp', 'litpose', 'lightningPose']:
             qc[camera] = LpQC(session, side=camera, one=one, **kwargs)
+        elif tracker in ['mm', 'mightyMouse']:
+            qc[camera] = MightyMouseQC(session, side=camera, one=one, **kwargs)
         qc[camera].run(**run_args)
     return qc
