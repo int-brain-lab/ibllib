@@ -24,9 +24,7 @@ br = BrainRegions()
 
 
 # the test session only has DeepLabCut pose estimates, and these loaders don't take a tracker argument
-_use_dlc = unittest.mock.patch.object(
-    SessionLoader, 'load_pose', functools.partialmethod(SessionLoader.load_pose, tracker='dlc')
-)
+_use_dlc = unittest.mock.patch.object(SessionLoader, 'load_pose', functools.partialmethod(SessionLoader.load_pose, tracker='dlc'))
 
 
 class TestSpikeInterface(unittest.TestCase):
