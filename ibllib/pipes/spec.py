@@ -55,7 +55,7 @@ class TaskSpec:
     name: str
     """str: The task name, unique within a session (e.g. 'Trials_ChoiceWorldTrialsNidq_00')."""
     executable: str
-    """str: The full module plus class name of the task (e.g. 'ibllib.pipes.video_tasks.DLC')."""
+    """str: The full module plus class name of the task (e.g. 'ibllib.pipes.video_tasks.LightningPose')."""
     arguments: dict = field(default_factory=dict)
     """dict: The keyword arguments passed to the task class constructor. Must be JSON serializable."""
     parents: list = field(default_factory=list)

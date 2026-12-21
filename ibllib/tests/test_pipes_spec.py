@@ -52,8 +52,8 @@ class TestRouting(unittest.TestCase):
     def test_task_env(self):
         self.assertEqual('mpci', routing.task_env('mpci.suite2p.task.MesoscopePreprocess'))
         self.assertEqual('roicat', routing.task_env('mpci.chronic.roicat.task.ROICaTTask'))  # longest match
-        self.assertEqual('dlc', routing.task_env('ibllib.pipes.video_tasks.DLC'))
-        self.assertIsNone(routing.task_env('ibllib.pipes.video_tasks.DLCFoo'))  # not a dotted prefix
+        self.assertEqual('litpose', routing.task_env('ibllib.pipes.video_tasks.LightningPose'))
+        self.assertIsNone(routing.task_env('ibllib.pipes.video_tasks.LightningPoseFoo'))  # not a dotted prefix
         self.assertIsNone(routing.task_env('mpcifoo.task.Task'))
         self.assertIsNone(routing.task_env('ibllib.pipes.video_tasks.VideoCompress'))
         self.assertEqual('bar', routing.task_env('foo.Task', routes={'foo.': 'bar'}))
