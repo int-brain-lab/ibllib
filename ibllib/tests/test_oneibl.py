@@ -381,7 +381,14 @@ class TestRegistration(unittest.TestCase):
         np.save(self.rev_path.joinpath('spikes.times.npy'), np.random.random(300))
         np.save(self.rev_path.joinpath('spikes.amps.npy'), np.random.random(300))
 
-        self.today_revision = datetime.datetime.today().strftime('%Y-%m-%d')
+        # ONE names new revisions after today's date: use a random far-future date instead so that
+        # concurrent test runs on the same database (e.g. CI matrix jobs) do not share revisions
+        fake_today = datetime.datetime(random.randint(2100, 9999), random.randint(1, 12), random.randint(1, 28))
+        fake_datetime = type('FakeDatetime', (datetime.datetime,), {'today': classmethod(lambda cls: fake_today)})
+        datetime_patch = mock.patch('one.registration.datetime', Bunch(datetime=fake_datetime, date=datetime.date))
+        datetime_patch.start()
+        self.addCleanup(datetime_patch.stop)
+        self.today_revision = fake_today.strftime('%Y-%m-%d')
 
         # Create a revision if doesn't already exist
         try:
@@ -645,14 +652,14 @@ class TestRegistration(unittest.TestCase):
         self.td.cleanup()
         self.one.alyx.rest('revisions', 'delete', id=self.rev['name'])
         self.one.alyx.rest('tags', 'delete', id=self.tag['name'])
-        today_revision = self.one.alyx.rest('revisions', 'list')
-        today_rev = [rev for rev in today_revision if self.today_revision in rev['name']]
-        for rev in today_rev:
-            self.one.alyx.rest('revisions', 'delete', id=rev['name'])
-
-        v1_rev = [rev for rev in today_revision if self.revision in rev['name']]
-        for rev in v1_rev:
-            self.one.alyx.rest('revisions', 'delete', id=rev['name'])
+        # Only delete this test's revisions, i.e. the random ones and their 'a', 'b', ... increments
+        for rev in self.one.alyx.rest('revisions', 'list', no_cache=True):
+            if rev['name'].startswith((self.today_revision, self.revision)):
+                try:
+                    self.one.alyx.rest('revisions', 'delete', id=rev['name'])
+                except HTTPError as ex:
+                    if ex.errno != 404:
+                        raise ex
         # Delete weighings
         for w in self.one.alyx.rest('subjects', 'read', id=self.subject)['weighings']:
             self.one.alyx.rest('weighings', 'delete', id=w['url'].split('/')[-1])

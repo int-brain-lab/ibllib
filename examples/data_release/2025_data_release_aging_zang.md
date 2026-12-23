@@ -65,6 +65,18 @@ If you use this dataset in your research, please cite:
 
 ## Data release notes and changelog
 
+### 2027 Q1: corrected probe sync
+
+Probe sync glitches: in 5 insertions (NR_0031 2023-07-14 probe00 and probe01, ZFM-02368 2021-06-01 probe00 and probe01, PL017 2021-11-09 probe00), a glitch in the probe or nidq sync during the recording (dropped or duplicated sync pulses, a spurious pulse) broke the synchronisation from that point on: spike times after the glitch were off against behaviour by up to 3.2 s. The probe sync, `spikes.times` and `passingSpikes.table.pqt` were recomputed and released as revision `2026-12-21`, now the default. The previous files remain available under their earlier revision and carry a data notice. **If you analysed spike times of these insertions, clear your cache and reload them.** The details are in [this issue](https://github.com/int-brain-lab/lfpack/issues/8).
+
+The dated tag `2027_Q1_Zang_et_al_Aging` holds the full release as of this update, earlier releases included.
+
+### 2026 Q4: corrected spike times
+
+In 17 insertions recorded with SpikeGLX versions older than 2022-10-12, the probe sync file misses its first sync pulses. The spikes of these insertions were shifted against behaviour by a multiple of 0.5 s. The probe sync, `spikes.times` and `passingSpikes.table.pqt` (the spikes of the good units) were recomputed and released as revision `2026-12-14`, now the default. The previous files remain available under their earlier revision and carry a data notice. **If you analysed spike times of these insertions, clear your cache and reload them.** The details and the list of insertions are in [this issue](https://github.com/int-brain-lab/iblalyx/issues/186).
+
+The dated tag `2026_Q4_Zang_et_al_Aging` holds the full release as of this update, the 2025 Q3 release included.
+
 ### 2025 Q3: initial release
 
 The release tag used for the publication was added, combining the lifespan recordings with the brain-wide map sessions included in the analysis.
