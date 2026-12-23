@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [4.2.0] Unreleased
 
+### Removed
+- DeepLabCut support: the `video_tasks.DLC` and `video_tasks.EphysPostDLC` tasks, the `dlc` task environment and `flags.create_dlc_flags`; existing DLC datasets can still be loaded and QCed
+
 ### Added
 - `task_metrics.check_wheel_discontinuities`: flags wheel position jumps of a full revolution or more
 - `qc.base.return_qc_datasets`: decorator associating QC checks with the datasets they assess; the wheel QC checks now set the wheel dataset QC
@@ -15,6 +18,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `task_metrics.get_iti_delay_secs`: the intended ITI of a session; from iblrig v8.30.0 this is the ITI_DELAY_SECS task parameter, before which it is 1 s (1.5 s for imagingChoiceWorld)
 
 ### Changed
+- `SessionLoader.load_pose` loads `lightningPose` estimates by default; pass `tracker='dlc'` for DeepLabCut ones
+- The dynamic pipeline runs `LightningPose` and `PostLP` in place of `DLC` and `PostDLC`
+- `PostLP` takes a `trials_collection` argument (default `alf`) and supports sessions with more than one task protocol
 - `FpgaTrials` falls back on unchecked spacers, then trial start TTLs, when the protocol spacers can't be used; the protocol period is validated by the number of trial TTLs
 - The trials task stores the protocol period in the experiment description when it wasn't determined from the spacers
 - `ephys_fpga.get_protocol_period` asserts the number of spacers detected matches the number expected; passive protocols run with iblrig v8.1.0 - v8.18.x send no spacer

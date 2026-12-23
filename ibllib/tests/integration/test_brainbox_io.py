@@ -1,7 +1,9 @@
+import functools
 import logging
 import hashlib
 import os
 import unittest
+import unittest.mock
 
 import pandas as pd
 import numpy as np
@@ -19,6 +21,10 @@ from ibllib.tests.base import IntegrationTest
 _logger = logging.getLogger('ibllib')
 _logger.setLevel(10)
 br = BrainRegions()
+
+
+# the test session only has DeepLabCut pose estimates, and these loaders don't take a tracker argument
+_use_dlc = unittest.mock.patch.object(SessionLoader, 'load_pose', functools.partialmethod(SessionLoader.load_pose, tracker='dlc'))
 
 
 class TestSpikeInterface(unittest.TestCase):
@@ -243,7 +249,7 @@ class TestSessionLoader(IntegrationTest):
         self.assertCountEqual(['times', 'position', 'velocity', 'acceleration'], self.sess_loader.wheel.columns)
 
     def test_load_pose(self):
-        self.sess_loader.load_pose(likelihood_thr=0.9, views=['left', 'body'])
+        self.sess_loader.load_pose(likelihood_thr=0.9, views=['left', 'body'], tracker='dlc')
         self.assertIsInstance(self.sess_loader.pose, dict)
         self.assertCountEqual(['leftCamera', 'bodyCamera'], self.sess_loader.pose.keys())
         self.assertIn('times', self.sess_loader.pose['leftCamera'].columns)
@@ -258,7 +264,7 @@ class TestSessionLoader(IntegrationTest):
         ]
         self.assertCountEqual(['pupil_bottom_r_x', 'pupil_bottom_r_y'], all_nan)
 
-        self.sess_loader.load_pose(likelihood_thr=0.5, views=['left'])
+        self.sess_loader.load_pose(likelihood_thr=0.5, views=['left'], tracker='dlc')
         all_nan = [
             c for c in self.sess_loader.pose['leftCamera'].columns if all(np.isnan(self.sess_loader.pose['leftCamera'][c]))
         ]
@@ -276,6 +282,7 @@ class TestSessionLoader(IntegrationTest):
         self.sess_loader.load_motion_energy(views=['left'])
         self.assertCountEqual(['leftCamera'], self.sess_loader.motion_energy.keys())
 
+    @_use_dlc
     def test_load_pupil(self):
         self.sess_loader.load_pupil()
         self.assertCountEqual(['pupilDiameter_raw', 'pupilDiameter_smooth'], self.sess_loader.pupil.columns)
@@ -285,6 +292,7 @@ class TestSessionLoader(IntegrationTest):
             self.sess_loader.load_pupil(snr_thresh=20)
             self.assertTrue(self.sess_loader.pupil.empty)
 
+    @_use_dlc
     def test_load_session_data(self):
         # Instantiate new session loader
         self.sess_loader = SessionLoader(one=self.one, session_path=self.session_path)
