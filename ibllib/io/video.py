@@ -1,5 +1,6 @@
 """Functions for fetching video frames, meta data and file locations"""
 
+import os
 import sys
 import re
 from datetime import timedelta
@@ -7,6 +8,7 @@ from pathlib import Path
 
 import cv2
 import numpy as np
+import requests
 
 from iblutil.util import Bunch
 from one.api import ONE
@@ -31,6 +33,8 @@ class VideoStreamer:
             url_vid = next(fr['data_url'] for fr in url_vid['file_records'] if fr['data_url'])
         self.url = url_vid
         self._par = params.get(silent=True)
+        # OpenCV 5.1 wheels verify https certificates but do not find the system ones
+        os.environ.setdefault('OPENCV_FFMPEG_CAPTURE_OPTIONS', f'ca_file;{requests.certs.where()}')
         self.cap = cv2.VideoCapture(self._url)
         self.total_frames = int(self.cap.get(cv2.CAP_PROP_FRAME_COUNT))
 
