@@ -1348,7 +1348,7 @@ class SessionLoader:
         wheel: boolean
             Whether to load wheel data (position, velocity, acceleration) into SessionLoader.wheel, default is True
         pose: boolean
-            Whether to load pose tracking results (DLC) for each available camera into SessionLoader.pose,
+            Whether to load pose tracking results for each available camera into SessionLoader.pose,
             default is True
         motion_energy: boolean
             Whether to load motion energy data (whisker pad for left/right camera, body for body camera)
@@ -1481,9 +1481,9 @@ class SessionLoader:
         self.wheel = self.wheel.apply(np.float32)
         self.data_info.loc[self.data_info['name'] == 'wheel', 'is_loaded'] = True
 
-    def load_pose(self, likelihood_thr=0.9, views=['left', 'right', 'body'], tracker='dlc'):
+    def load_pose(self, likelihood_thr=0.9, views=['left', 'right', 'body'], tracker='lightningPose'):
         """
-        Function to load the pose estimation results (DLC) into SessionLoader.pose. SessionLoader.pose is a
+        Function to load the pose estimation results into SessionLoader.pose. SessionLoader.pose is a
         dictionary where keys are the names of the cameras for which pose data is loaded, and values are pandas
         Dataframes with the timestamps and pose data, one row for each body part tracked for that camera.
 
@@ -1496,7 +1496,8 @@ class SessionLoader:
         views: list
             List of camera views for which to try and load data. Possible options are {'left', 'right', 'body'}
         tracker : str
-            Tracking algorithm to load pose estimates from. Possible options are {'dlc', 'lightningPose'}
+            Tracking algorithm to load pose estimates from. Possible options are {'lightningPose', 'dlc'}.
+            Default is 'lightningPose'; use 'dlc' for sessions that only have DeepLabCut estimates
         """
         # empty the dictionary so that if one loads only one view, after having loaded several, the others don't linger
         tracker = 'lightningPose' if tracker in ['lp', 'litpose'] else tracker

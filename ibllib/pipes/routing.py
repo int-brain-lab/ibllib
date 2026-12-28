@@ -6,7 +6,7 @@ environment it is running in.
 
 The top-level package of an executable usually determines the environment (e.g. all ``mpci``
 tasks run in the ``mpci`` env). The exceptions are ibllib tasks that have their own environment,
-e.g. DLC and spike sorting. Any executable without a matching route is run in the base
+e.g. pose estimation and spike sorting. Any executable without a matching route is run in the base
 environment (``None``).
 
 The :attr:`ibllib.pipes.tasks.Task.env` class attribute must match the route of the task's
@@ -16,8 +16,8 @@ Examples
 --------
 >>> task_env('mpci.suite2p.task.MesoscopePreprocess')
 'mpci'
->>> task_env('ibllib.pipes.video_tasks.DLC')
-'dlc'
+>>> task_env('ibllib.pipes.video_tasks.LightningPose')
+'litpose'
 >>> task_env('ibllib.pipes.video_tasks.VideoCompress') is None
 True
 """
@@ -25,7 +25,6 @@ True
 from pathlib import Path
 
 ROUTES = {
-    'ibllib.pipes.video_tasks.DLC': 'dlc',
     'ibllib.pipes.video_tasks.LightningPose': 'litpose',
     'ibllib.pipes.video_tasks.LightningAction': 'litaction',
     'ibllib.pipes.ephys_tasks.SpikeSorting': 'iblsorter',
@@ -36,7 +35,6 @@ ROUTES = {
 
 _PYTHON = Path.home() / 'Documents' / 'PYTHON'
 ENV_PATHS = {
-    'dlc': _PYTHON / 'envs' / 'dlcenv',
     'litpose': _PYTHON / 'envs' / 'litpose',
     'litaction': _PYTHON / 'envs' / 'litaction',
     'iblsorter': _PYTHON / 'SPIKE_SORTING' / 'ibl-sorter' / '.venv',

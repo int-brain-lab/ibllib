@@ -9,7 +9,7 @@ import cv2
 import pandas as pd
 import numpy as np
 
-from ibllib.qc.dlc import DlcQC, LpQC
+from ibllib.qc.dlc import LpQC
 from ibllib.io import ffmpeg, raw_daq_loaders
 from ibllib.pipes import base_tasks
 from ibllib.io.video import get_video_meta
@@ -18,10 +18,10 @@ from ibllib.io.extractors.base import run_extractor_classes
 from ibllib.io.extractors.ephys_fpga import get_sync_and_chn_map
 from ibllib.qc.camera import run_all_qc as run_camera_qc, CameraQC
 from ibllib.misc import check_nvidia_driver
-from ibllib.io.video import label_from_path, assert_valid_label
+from ibllib.io.video import label_from_path
 from ibllib.plots.snapshot import ReportSnapshot
-from ibllib.plots.figures import dlc_qc_plot, lp_qc_plot, load_pawstates_qc_data, pawstates_qc_plot
-from brainbox.behavior.dlc import likelihood_threshold, get_licks, get_pupil_diameter, get_smooth_pupil_diameter
+from ibllib.plots.figures import lp_qc_plot, load_pawstates_qc_data, pawstates_qc_plot
+from brainbox.behavior.dlc import likelihood_threshold, get_licks, get_pupil_diameter
 
 _logger = logging.getLogger('ibllib')
 
@@ -346,392 +346,6 @@ class VideoSyncQcNidq(base_tasks.VideoTask):
         return output_files
 
 
-class DLC(base_tasks.VideoTask):
-    """
-    This task relies on a correctly installed dlc environment as per
-    https://github.com/int-brain-lab/iblvideo#installing-dlc-locally-on-an-ibl-server---tensorflow-2120
-
-    If your environment is set up otherwise, make sure that you set the respective attributes:
-    t = EphysDLC(session_path)
-    t.dlcenv = Path('/path/to/your/dlcenv/bin/activate')
-    t.scripts = Path('/path/to/your/iblscripts/deploy/serverpc/dlc')
-    """
-
-    gpu = 1
-    cpu = 4
-    io_charge = 100
-    level = 2
-    force = True
-    job_size = 'large'
-    env = 'dlc'
-
-    dlcenv = Path.home().joinpath('Documents', 'PYTHON', 'envs', 'dlcenv', 'bin', 'activate')
-    scripts = Path.home().joinpath('Documents', 'PYTHON', 'iblscripts', 'deploy', 'serverpc', 'dlc')
-
-    @property
-    def signature(self):
-        signature = {
-            'input_files': [(f'_iblrig_{cam}Camera.raw.mp4', self.device_collection, True) for cam in self.cameras],
-            'output_files': [(f'_ibl_{cam}Camera.dlc.pqt', 'alf', True) for cam in self.cameras]
-            + [(f'{cam}Camera.ROIMotionEnergy.npy', 'alf', True) for cam in self.cameras]
-            + [(f'{cam}ROIMotionEnergy.position.npy', 'alf', True) for cam in self.cameras],
-        }
-
-        return signature
-
-    def _check_dlcenv(self):
-        """
-        Check DLC environment and return iblvideo version.
-
-        Attempts to import iblvideo directly. If unsuccessful, checks for necessary
-        scripts and environment, then retrieves version via subprocess.
-
-        Returns:
-            tuple: (version: str, needs_subprocess: bool)
-        """
-        try:
-            import iblvideo
-
-            version = iblvideo.__version__
-            needs_subprocess = False
-            _logger.info(f'Current environment contains iblvideo version {self.version}')
-        except ImportError:
-            # Check that scripts are present, dlcenv can be activated and get iblvideo version
-            assert len(list(self.scripts.rglob('run_dlc.*'))) == 2, (
-                f'Scripts run_dlc.sh and run_dlc.py do not exist in {self.scripts}'
-            )
-            assert len(list(self.scripts.rglob('run_motion.*'))) == 2, (
-                f'Scripts run_motion.sh and run_motion.py do not exist in {self.scripts}'
-            )
-            assert self.dlcenv.exists(), f'DLC environment does not exist in assumed location {self.dlcenv}'
-            command2run = f"source {self.dlcenv}; python -c 'import iblvideo; print(iblvideo.__version__)'"
-            process = subprocess.Popen(
-                command2run, shell=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, executable='/bin/bash'
-            )
-            info, error = process.communicate()
-            if process.returncode != 0:
-                raise AssertionError(f'DLC environment check failed\n{error.decode("utf-8")}')
-            version = info.decode('utf-8').strip().split('\n')[-1]
-            needs_subprocess = True
-        return version, needs_subprocess
-
-    @staticmethod
-    def _video_intact(file_mp4):
-        """Checks that the downloaded video can be opened and is not empty"""
-        cap = cv2.VideoCapture(str(file_mp4))
-        frame_count = cap.get(cv2.CAP_PROP_FRAME_COUNT)
-        intact = True if frame_count > 0 else False
-        cap.release()
-        return intact
-
-    def _run_dlc(self, file_mp4, cam, overwrite, flag_subprocess=True):
-        try:
-            if flag_subprocess:
-                _logger.info(f'iblvideo version {self.version}')
-                command2run = f'{self.scripts.joinpath("run_dlc.sh")} {str(self.dlcenv)} {file_mp4} {overwrite}'
-                _logger.info(command2run)
-                process = subprocess.Popen(
-                    command2run,
-                    shell=True,
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.PIPE,
-                    executable='/bin/bash',
-                )
-                info, error = process.communicate()
-                # info_str = info.decode("utf-8").strip()
-                # _logger.info(info_str)
-                if process.returncode != 0:
-                    error_str = error.decode('utf-8').strip()
-                    _logger.error(
-                        f'DLC failed for {cam}Camera.\n\n'
-                        f'++++++++ Output of subprocess for debugging ++++++++\n\n'
-                        f'{error_str}\n'
-                        f'++++++++++++++++++++++++++++++++++++++++++++\n'
-                    )
-                return process.returncode
-                pass
-            else:
-                from iblvideo import download_weights
-                from iblvideo.pose_dlc import dlc
-
-                path_dlc = download_weights()
-                dlc_result, _ = dlc(file_mp4, path_dlc=path_dlc, force=overwrite)
-                return 0
-        except Exception as e:
-            _logger.error(f'An error occurred while running DLC for {cam}Camera: {e}')
-            _logger.error(traceback.format_exc())
-            return -1
-
-    def _run_motion_energy(self, file_mp4, dlc_result, flag_subprocess=True):
-        if flag_subprocess:
-            command2run = f'{self.scripts.joinpath("run_motion.sh")} {str(self.dlcenv)} {file_mp4} {dlc_result}'
-            _logger.info(command2run)
-            process = subprocess.Popen(
-                command2run,
-                shell=True,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                executable='/bin/bash',
-            )
-            info, error = process.communicate()
-            # info_str = info.decode('utf-8').strip()
-            # _logger.info(info_str)
-            if process.returncode != 0:
-                error_str = error.decode('utf-8').strip()
-                _logger.error(
-                    f'Motion energy failed for {file_mp4}.\n\n'
-                    f'++++++++ Output of subprocess for debugging ++++++++\n\n'
-                    f'{error_str}\n'
-                    f'++++++++++++++++++++++++++++++++++++++++++++\n'
-                )
-            return_code = process.returncode
-        else:  # runs the motion energy calculation in the current environment
-            try:
-                from iblvideo.motion_energy import motion_energy
-
-                _ = motion_energy(file_mp4, dlc_result)
-                return_code = 0
-            except Exception:
-                _logger.error(
-                    f'Motion energy failed for {file_mp4}.\n\n'
-                    f'++++++++ Output of subprocess for debugging ++++++++\n\n'
-                    f'{traceback.format_exc()}\n'
-                    f'++++++++++++++++++++++++++++++++++++++++++++\n'
-                )
-                return_code = -1
-        return return_code
-
-    def _run(self, cams=None, overwrite=False):
-        # Check that the cams are valid for DLC, remove the ones that aren't
-        candidate_cams = cams or self.cameras
-        cams = []
-        for cam in candidate_cams:
-            try:
-                cams.append(assert_valid_label(cam))
-            except ValueError:
-                _logger.warning(f'{cam} is not a valid video label, this video will be skipped')
-        # Set up
-        self.session_id = self.one.path2eid(self.session_path)
-        actual_outputs = []
-
-        # Loop through cams
-        for cam in cams:
-            # Catch exceptions so that following cameras can still run
-            try:
-                # If all results exist and overwrite is False, skip computation
-                expected_outputs_present, expected_outputs = self.assert_expected(self.output_files, silent=True)
-                if overwrite is False and expected_outputs_present is True:
-                    actual_outputs.extend(expected_outputs)
-                    return actual_outputs
-                else:
-                    file_mp4 = next(self.session_path.joinpath('raw_video_data').glob(f'_iblrig_{cam}Camera.raw*.mp4'))
-                    if not file_mp4.exists():
-                        # In this case we set the status to Incomplete.
-                        _logger.error(f'No raw video file available for {cam}, skipping.')
-                        self.status = -3
-                        continue
-                    if not self._video_intact(file_mp4):
-                        _logger.error(f'Corrupt raw video file {file_mp4}')
-                        self.status = -1
-                        continue
-
-                    # Check that dlc environment is ok, shell scripts exists, and get iblvideo version, GPU addressable
-                    check_nvidia_driver()
-                    self.version, flag_subprocess = self._check_dlcenv()
-
-                    # Step 1: Run DLC for this camera
-                    _logger.info(f'Running DLC on {cam}Camera.')
-                    return_code = self._run_dlc(file_mp4, cam, overwrite, flag_subprocess=flag_subprocess)
-                    if return_code != 0:
-                        self.status = -1
-                        continue
-                    dlc_result = next(self.session_path.joinpath('alf').glob(f'_ibl_{cam}Camera.dlc*.pqt'))
-                    actual_outputs.append(dlc_result)
-
-                    # Step 2: Compute Motion Energy for this camera
-                    _logger.info(f'Computing motion energy for {cam}Camera')
-                    return_code = self._run_motion_energy(file_mp4, dlc_result, flag_subprocess=flag_subprocess)
-                    if return_code != 0:
-                        self.status = -1
-                        continue
-                    actual_outputs.append(next(self.session_path.joinpath('alf').glob(f'{cam}Camera.ROIMotionEnergy*.npy')))
-                    actual_outputs.append(next(self.session_path.joinpath('alf').glob(f'{cam}ROIMotionEnergy.position*.npy')))
-            except Exception:
-                _logger.error(traceback.format_exc())
-                self.status = -1
-                continue
-        # If status is Incomplete, check that there is at least one output.
-        # # Otherwise make sure it gets set to Empty (outputs = None), and set status to -1 to make sure it doesn't slip
-        if self.status == -3 and len(actual_outputs) == 0:
-            actual_outputs = None
-            self.status = -1
-        return actual_outputs
-
-
-class EphysPostDLC(base_tasks.VideoTask):
-    """
-    The post_dlc task takes dlc traces as input and computes useful quantities, as well as qc.
-    """
-
-    io_charge = 90
-    level = 3
-    force = True
-
-    def __init__(self, *args, **kwargs):
-        super().__init__(*args, **kwargs)
-        self.trials_collection = kwargs.get('trials_collection', 'alf')
-
-    @property
-    def signature(self):
-        return {
-            'input_files': [(f'_ibl_{cam}Camera.dlc.pqt', 'alf', True) for cam in self.cameras]
-            + [(f'_ibl_{cam}Camera.times.npy', 'alf', True) for cam in self.cameras]
-            +
-            # the following are required for the DLC plot only
-            # they are not strictly required, some plots just might be skipped
-            # In particular the raw videos don't need to be downloaded as they can be streamed
-            [(f'_iblrig_{cam}Camera.raw.mp4', self.device_collection, True) for cam in self.cameras]
-            + [(f'{cam}ROIMotionEnergy.position.npy', 'alf', False) for cam in self.cameras]
-            + [(f'{cam}Camera.ROIMotionEnergy.npy', 'alf', False) for cam in self.cameras]
-            +
-            # The trials table is used in the DLC QC, however this is not an essential dataset
-            [
-                ('_ibl_trials.table.pqt', self.trials_collection, False),
-                ('_ibl_wheel.position.npy', self.trials_collection, False),
-                ('_ibl_wheel.timestamps.npy', self.trials_collection, False),
-            ],
-            'output_files': [(f'_ibl_{cam}Camera.features.pqt', 'alf', True) for cam in self.cameras]
-            + [('licks.times.npy', 'alf', True)],
-        }
-
-    def _run(self, overwrite=True, run_qc=True, plot_qc=True):
-        """
-        Run the PostDLC task. Returns a list of file locations for the output files in signature. The created plot
-        (dlc_qc_plot.png) is not returned, but saved in session_path/snapshots and uploaded to Alyx as a note.
-
-        :param overwrite: bool, whether to recompute existing output files (default is False).
-                          Note that the dlc_qc_plot will be (re-)computed even if overwrite = False
-        :param run_qc: bool, whether to run the DLC QC (default is True)
-        :param plot_qc: bool, whether to create the dlc_qc_plot (default is True)
-
-        """
-        # Check if output files exist locally
-        exist, output_files = self.assert_expected(self.output_files, silent=True)
-        if exist and not overwrite:
-            _logger.warning('EphysPostDLC outputs exist and overwrite=False, skipping computations of outputs.')
-        else:
-            if exist and overwrite:
-                _logger.warning('EphysPostDLC outputs exist and overwrite=True, overwriting existing outputs.')
-            # Find all available DLC files
-            dlc_files = list(Path(self.session_path).joinpath('alf').rglob('_ibl_*Camera.dlc.*'))
-            for dlc_file in dlc_files:
-                _logger.debug(dlc_file)
-            output_files = []
-            combined_licks = []
-
-            for dlc_file in dlc_files:
-                # Catch unforeseen exceptions and move on to next cam
-                try:
-                    cam = label_from_path(dlc_file)
-                    # load dlc trace and camera times
-                    dlc = pd.read_parquet(dlc_file)
-                    dlc_thresh = likelihood_threshold(dlc, 0.9)
-                    # try to load respective camera times
-                    try:
-                        dlc_t = np.load(next(Path(self.session_path).joinpath('alf').rglob(f'_ibl_{cam}Camera.times.*npy')))
-                        times = True
-                        if dlc_t.shape[0] == 0:
-                            _logger.error(f'camera.times empty for {cam} camera. Computations using camera.times will be skipped')
-                            self.status = -1
-                            times = False
-                        elif dlc_t.shape[0] < len(dlc_thresh):
-                            _logger.error(
-                                f'Camera times shorter than DLC traces for {cam} camera. '
-                                f'Computations using camera.times will be skipped'
-                            )
-                            self.status = -1
-                            times = 'short'
-                    except StopIteration:
-                        self.status = -1
-                        times = False
-                        _logger.error(f'No camera.times for {cam} camera. Computations using camera.times will be skipped')
-                    # These features are only computed from left and right cam
-                    if cam in ('left', 'right'):
-                        features = pd.DataFrame()
-                        # If camera times are available, get the lick time stamps for combined array
-                        if times is True:
-                            _logger.info(f'Computing lick times for {cam} camera.')
-                            combined_licks.append(get_licks(dlc_thresh, dlc_t))
-                        elif times is False:
-                            _logger.warning(f'Skipping lick times for {cam} camera as no camera.times available')
-                        elif times == 'short':
-                            _logger.warning(f'Skipping lick times for {cam} camera as camera.times are too short')
-                        # Compute pupil diameter, raw and smoothed
-                        _logger.info(f'Computing raw pupil diameter for {cam} camera.')
-                        features['pupilDiameter_raw'] = get_pupil_diameter(dlc_thresh)
-                        try:
-                            _logger.info(f'Computing smooth pupil diameter for {cam} camera.')
-                            features['pupilDiameter_smooth'] = get_smooth_pupil_diameter(features['pupilDiameter_raw'], cam)
-                        except Exception:
-                            _logger.error(f'Computing smooth pupil diameter for {cam} camera failed, saving all NaNs.')
-                            _logger.error(traceback.format_exc())
-                            features['pupilDiameter_smooth'] = np.nan
-                        # Save to parquet
-                        features_file = Path(self.session_path).joinpath('alf', f'_ibl_{cam}Camera.features.pqt')
-                        features.to_parquet(features_file)
-                        output_files.append(features_file)
-
-                    # For all cams, compute DLC QC if times available
-                    if run_qc is True and times in [True, 'short']:
-                        # Setting download_data to False because at this point the data should be there
-                        qc = DlcQC(self.session_path, side=cam, one=self.one, download_data=False)
-                        qc.run(update=True)
-                    else:
-                        if times is False:
-                            _logger.warning(f'Skipping QC for {cam} camera as no camera.times available')
-                        if not run_qc:
-                            _logger.warning(f'Skipping QC for {cam} camera as run_qc=False')
-
-                except Exception:
-                    _logger.error(traceback.format_exc())
-                    self.status = -1
-                    continue
-
-            # Combined lick times
-            if len(combined_licks) > 0:
-                lick_times_file = Path(self.session_path).joinpath('alf', 'licks.times.npy')
-                np.save(lick_times_file, sorted(np.concatenate(combined_licks)))
-                output_files.append(lick_times_file)
-            else:
-                _logger.warning('No lick times computed for this session.')
-
-        if plot_qc:
-            _logger.info('Creating DLC QC plot')
-            try:
-                session_id = self.one.path2eid(self.session_path)
-                fig_path = self.session_path.joinpath('snapshot', 'dlc_qc_plot.png')
-                if not fig_path.parent.exists():
-                    fig_path.parent.mkdir(parents=True, exist_ok=True)
-                fig = dlc_qc_plot(
-                    self.session_path,
-                    one=self.one,
-                    cameras=self.cameras,
-                    device_collection=self.device_collection,
-                    trials_collection=self.trials_collection,
-                )
-                fig.savefig(fig_path)
-                fig.clf()
-                snp = ReportSnapshot(self.session_path, session_id, one=self.one)
-                snp.outputs = [fig_path]
-                snp.register_images(widths=['orig'], function=str(dlc_qc_plot.__module__) + '.' + str(dlc_qc_plot.__name__))
-            except Exception:
-                _logger.error('Could not create and/or upload DLC QC Plot')
-                _logger.error(traceback.format_exc())
-                self.status = -1
-
-        return output_files
-
-
 class LightningPose(base_tasks.VideoTask):
     # TODO: make one task per cam?
     # TODO: separate pose and motion energy
@@ -892,7 +506,7 @@ class LightningPose(base_tasks.VideoTask):
         return actual_outputs
 
 
-class PostLP(base_tasks.VideoTask, base_tasks.BehaviourTask):
+class PostLP(base_tasks.VideoTask):
     """
     The PostLP task takes LP traces as input and computes useful quantities, as well as qc.
 
@@ -905,14 +519,13 @@ class PostLP(base_tasks.VideoTask, base_tasks.BehaviourTask):
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
-        self.trials_collection = self.get_task_collection()
+        self.trials_collection = kwargs.get('trials_collection', 'alf')
 
     @property
     def signature(self):
         return {
             'input_files': [(f'_ibl_{cam}Camera.lightningPose.pqt', 'alf', True) for cam in self.cameras]
             + [(f'_ibl_{cam}Camera.times.npy', 'alf', True) for cam in self.cameras]
-            + [('_ibl_experiment.description.yaml', self.trials_collection, True)]
             +
             # the following are required for the LP plot only
             # they are not strictly required, some plots just might be skipped
@@ -1043,7 +656,7 @@ class PostLP(base_tasks.VideoTask, base_tasks.BehaviourTask):
                     one=self.one,
                     cameras=self.cameras,
                     device_collection=self.device_collection,
-                    trials_collection=self.trials_collection or 'alf',
+                    trials_collection=self.trials_collection,
                 )
                 fig.savefig(fig_path)
                 fig.clf()

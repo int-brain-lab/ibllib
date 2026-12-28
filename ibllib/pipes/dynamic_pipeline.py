@@ -470,14 +470,14 @@ def get_video_tasks(acquisition_description, sync_tasks, behavior_tasks=None, **
         if video_compressed:
             # This is for widefield case where the video is already compressed
             video_tasks[tn] = type((tn := 'VideoConvert'), (vtasks.VideoConvert,), {})(**kwargs, **video_kwargs)
-            dlc_parent_task = video_tasks['VideoConvert']
+            pose_parent_task = video_tasks['VideoConvert']
             video_tasks[tn] = type((tn := f'VideoSyncQC_{sync}'), (vtasks.VideoSyncQcCamlog,), {})(
                 **kwargs, **video_kwargs, **sync_kwargs
             )
         else:
             video_tasks[tn] = type((tn := 'VideoRegisterRaw'), (vtasks.VideoRegisterRaw,), {})(**kwargs, **video_kwargs)
             video_tasks[tn] = type((tn := 'VideoCompress'), (vtasks.VideoCompress,), {})(**kwargs, **video_kwargs, **sync_kwargs)
-            dlc_parent_task = video_tasks['VideoCompress']
+            pose_parent_task = video_tasks['VideoCompress']
             if sync == 'bpod':
                 video_tasks[tn] = type((tn := f'VideoSyncQC_{sync}'), (vtasks.VideoSyncQcBpod,), {})(
                     **kwargs, **video_kwargs, **sync_kwargs, parents=[video_tasks['VideoCompress']]
@@ -491,21 +491,23 @@ def get_video_tasks(acquisition_description, sync_tasks, behavior_tasks=None, **
 
         if sync_kwargs['sync'] != 'bpod':
             # Here we restrict to videos that we support (left, right or body)
-            # Currently there is no plan to run DLC on the belly cam
+            # Currently there is no plan to run pose estimation on the belly cam
             subset_cams = [c for c in cams if c in ('left', 'right', 'body')]
             video_kwargs['cameras'] = subset_cams
-            video_tasks[tn] = type((tn := 'DLC'), (vtasks.DLC,), {})(**kwargs, **video_kwargs, parents=[dlc_parent_task])
+            video_tasks[tn] = type((tn := 'LightningPose'), (vtasks.LightningPose,), {})(
+                **kwargs, **video_kwargs, parents=[pose_parent_task]
+            )
 
-            # The PostDLC plots require a trials object for QC
+            # The PostLP plots require a trials object for QC
             # Find the first active trials task that outputs a trials.table dataset
             trials_task = next(filter(is_active_trials_task, (behavior_tasks or {}).values()), None)
             if trials_task:
-                parents = [video_tasks['DLC'], video_tasks[f'VideoSyncQC_{sync}'], trials_task]
+                parents = [video_tasks['LightningPose'], video_tasks[f'VideoSyncQC_{sync}'], trials_task]
                 trials_collection = getattr(trials_task, 'output_collection', 'alf')
             else:
-                parents = [video_tasks['DLC'], video_tasks[f'VideoSyncQC_{sync}']]
+                parents = [video_tasks['LightningPose'], video_tasks[f'VideoSyncQC_{sync}']]
                 trials_collection = 'alf'
-            video_tasks[tn] = type((tn := 'PostDLC'), (vtasks.EphysPostDLC,), {})(
+            video_tasks[tn] = type((tn := 'PostLP'), (vtasks.PostLP,), {})(
                 **kwargs, cameras=subset_cams, trials_collection=trials_collection, parents=parents
             )
 
